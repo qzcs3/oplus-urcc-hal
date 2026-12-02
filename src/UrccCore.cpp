@@ -75,7 +75,6 @@ constexpr int kClusterFirstCpu[4] = {0, 4, 7, 7};
 constexpr const char* kKgslBusy = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
 constexpr const char* kKgslDevfreqMin = "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq";
 constexpr const char* kKgslDevfreqMax = "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq";
-constexpr const char* kDdrMin = "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/min_freq";
 constexpr const char* kCpuThermalTemp = "/sys/class/thermal/thermal_zone44/temp";
 constexpr const char* kDrmDpms = "/sys/class/drm/card0-DSI-1/dpms";
 constexpr const char* kBacklightActual = "/sys/class/backlight/panel0-backlight/actual_brightness";
@@ -86,11 +85,12 @@ constexpr const char* kSchedWindowTicks = "/proc/sys/kernel/sched_ravg_window_nr
 constexpr const char* kCpuBoostTouch = "/sys/devices/system/cpu/cpu_boost/sched_boost_on_input";
 
 // Verified A52s SM7325 writable node families for path-addressed UAH requests.
+// Narrowed to core_ctl/ under cpu{0,4,7} so CPU hotplug `online` can never be touched.
 constexpr const char* kWritablePrefixes[] = {
     "/sys/devices/system/cpu/cpufreq/",
-    "/sys/devices/system/cpu/cpu0/",
-    "/sys/devices/system/cpu/cpu4/",
-    "/sys/devices/system/cpu/cpu7/",
+    "/sys/devices/system/cpu/cpu0/core_ctl/",
+    "/sys/devices/system/cpu/cpu4/core_ctl/",
+    "/sys/devices/system/cpu/cpu7/core_ctl/",
     "/sys/devices/system/cpu/cpu_boost/",
     "/sys/class/kgsl/kgsl-3d0/",
     "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/",
@@ -129,12 +129,13 @@ bool starts_with(const std::string& s, const char* prefix) {
 }
 
 bool is_thermal_throttle_node(const std::string& path) {
-    // Thermal HAL owns ceiling throttling; never let URCC lock CPU/GPU max_freq
-    // or write directly to kernel thermal/cooling nodes.
+    // Thermal HAL owns ceiling throttling; never let URCC lock CPU/GPU/devfreq
+    // max_freq or write directly to kernel thermal/cooling nodes.
     return starts_with(path, "/sys/class/thermal/") ||
            ends_with(path, "/scaling_max_freq") ||
            ends_with(path, "/devfreq/max_freq") ||
-           ends_with(path, "/3d00000.qcom,kgsl-3d0/max_freq") ||
+           (starts_with(path, "/sys/class/devfreq/") && ends_with(path, "/max_freq")) ||
+           path == "/sys/class/kgsl/kgsl-3d0/max_gpuclk" ||
            ends_with(path, "/thermal_up_thres");
 }
 
@@ -142,10 +143,38 @@ bool is_reversible_floor_node(const std::string& path) {
     return (starts_with(path, "/sys/devices/system/cpu/cpufreq/") &&
             ends_with(path, "/scaling_min_freq")) ||
            path == kKgslDevfreqMin ||
-           path == "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/min_freq" ||
+           (starts_with(path, "/sys/class/devfreq/") && ends_with(path, "/min_freq")) ||
            (starts_with(path, "/sys/devices/system/cpu/cpu") &&
-            ends_with(path, "/core_ctl/min_cpus")) ||
-           path == kDdrMin;
+            ends_with(path, "/core_ctl/min_cpus"));
+}
+
+const std::vector<int64_t>& fallback_opps_for_devfreq(const std::string& path) {
+    if (path == "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/min_freq" ||
+        starts_with(path, "/sys/class/devfreq/kgsl-busmon/")) {
+        return kAdreno642LHz;
+    }
+    if (starts_with(path, "/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/")) {
+        return kSm7325LlccBw;
+    }
+    if (starts_with(path, "/sys/class/devfreq/1d84000.ufshc/")) {
+        return kSm7325UfsHz;
+    }
+    return kSm7325DdrBw;
+}
+
+int64_t clamp_to_max_opp(int64_t target, int64_t cur_max, const std::vector<int64_t>& avail) {
+    if (cur_max <= 0 || target <= cur_max) {
+        return target;
+    }
+    int64_t best = avail.empty() ? cur_max : avail.front();
+    bool found = false;
+    for (int64_t v : avail) {
+        if (v <= cur_max && (!found || v > best)) {
+            best = v;
+            found = true;
+        }
+    }
+    return found ? best : cur_max;
 }
 
 const std::vector<int64_t>& fallback_opps_for_policy(const std::string& policy_dir) {
@@ -155,20 +184,24 @@ const std::vector<int64_t>& fallback_opps_for_policy(const std::string& policy_d
     return kPolicy0Opps;
 }
 
-bool core_ctl_bounds_for_path(const std::string& path, int64_t* min_v, int64_t* max_v) {
+bool core_ctl_bounds_for_path(const std::string& path, int64_t* min_v, int64_t* max_v,
+                              int64_t* stock_default = nullptr) {
     if (starts_with(path, "/sys/devices/system/cpu/cpu0/core_ctl/")) {
         *min_v = 1;  // Never allow isolating/offlining all silver cores.
         *max_v = 4;
+        if (stock_default) *stock_default = 1;
         return true;
     }
     if (starts_with(path, "/sys/devices/system/cpu/cpu4/core_ctl/")) {
         *min_v = 0;
         *max_v = 3;
+        if (stock_default) *stock_default = 2;  // Verified live A52s SM7325 stock baseline.
         return true;
     }
     if (starts_with(path, "/sys/devices/system/cpu/cpu7/core_ctl/")) {
         *min_v = 0;
         *max_v = 1;
+        if (stock_default) *stock_default = 0;
         return true;
     }
     return false;
@@ -213,6 +246,15 @@ bool UrccCore::is_safe_path(const std::string& path) {
     return true;
 }
 
+bool UrccCore::has_control_chars(const std::string& value) {
+    for (unsigned char c : value) {
+        if ((c < 0x20 && c != '\t') || c == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool UrccCore::parse_strict_i64(const std::string& s, int64_t* out) {
     std::string t = trim_ws(s);
     if (t.empty()) {
@@ -232,10 +274,14 @@ int64_t UrccCore::snap_to_table(int64_t target, const std::vector<int64_t>& tabl
     if (table.empty()) {
         return target;
     }
+    auto abs_diff = [](int64_t a, int64_t b) -> uint64_t {
+        return (a >= b) ? (static_cast<uint64_t>(a) - static_cast<uint64_t>(b))
+                        : (static_cast<uint64_t>(b) - static_cast<uint64_t>(a));
+    };
     int64_t best = table.front();
-    int64_t best_diff = std::llabs(target - best);
+    uint64_t best_diff = abs_diff(target, best);
     for (int64_t v : table) {
-        const int64_t diff = std::llabs(target - v);
+        const uint64_t diff = abs_diff(target, v);
         if (diff < best_diff || (diff == best_diff && v > best)) {
             best = v;
             best_diff = diff;
@@ -480,7 +526,16 @@ int64_t UrccCore::now_monotonic_ms() {
 
 UrccCore::UrccCore(std::string sysfs_root) : mSysfsRoot(std::move(sysfs_root)) {}
 
-UrccCore::~UrccCore() = default;
+UrccCore::~UrccCore() {
+    {
+        std::lock_guard<std::mutex> guard(mLeaseLock);
+        mLeaseStop = true;
+    }
+    mLeaseCv.notify_all();
+    if (mLeaseTimer.joinable()) {
+        mLeaseTimer.join();
+    }
+}
 
 const UrccResource* UrccCore::find(uint32_t id) const {
     const uint32_t key = normalize_id(id);
@@ -672,15 +727,17 @@ bool UrccCore::write_node(const std::string& path, const std::string& value,
         if (!sanitize_cpufreq_write(value, false, avail, &khz, error)) {
             return false;
         }
-        // Clamp against current scaling_max_freq if readable so kernel never returns EINVAL.
+        // Clamp against current scaling_max_freq so kernel never returns EINVAL.
         int64_t cur_max = 0;
-        if (read_first_i64(dir + "/scaling_max_freq", &cur_max) && cur_max > 0 && khz > cur_max) {
-            khz = snap_to_table(cur_max, avail);
-            if (khz > cur_max) khz = cur_max;
+        if (read_first_i64(dir + "/scaling_max_freq", &cur_max) && cur_max > 0) {
+            khz = clamp_to_max_opp(khz, cur_max, avail);
         }
         if (out_lease) {
+            // Defer sysfs write to record_lease() so concurrent higher leases
+            // never experience a transient dip or double sysfs write.
             out_lease->node_path = path;
             out_lease->value = khz;
+            return true;
         }
         if (!write_file_raw(path, std::to_string(khz))) {
             if (error) *error = "write failed: " + path;
@@ -698,6 +755,7 @@ bool UrccCore::write_node(const std::string& path, const std::string& value,
         if (out_lease) {
             out_lease->node_path = path;
             out_lease->value = hz;
+            return true;
         }
         if (!write_file_raw(path, std::to_string(hz))) {
             if (error) *error = "write failed: " + path;
@@ -728,22 +786,16 @@ bool UrccCore::write_node(const std::string& path, const std::string& value,
     if (starts_with(path, "/sys/class/devfreq/") && ends_with(path, "/min_freq")) {
         const size_t slash = path.rfind('/');
         const std::string dir = path.substr(0, slash);
-        const std::vector<int64_t>* fb = &kSm7325DdrBw;
-        if (starts_with(path, "/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/")) {
-            fb = &kSm7325LlccBw;
-        } else if (starts_with(path, "/sys/class/devfreq/kgsl-busmon/")) {
-            fb = &kAdreno642LHz;
-        } else if (starts_with(path, "/sys/class/devfreq/1d84000.ufshc/")) {
-            fb = &kSm7325UfsHz;
-        }
-        const auto avail = read_freq_table(dir + "/available_frequencies", *fb);
+        const auto avail = read_freq_table(dir + "/available_frequencies",
+                                           fallback_opps_for_devfreq(path));
         int64_t freq = 0;
         if (!sanitize_ddr_freq(value, avail, &freq, error)) {
             return false;
         }
-        if (out_lease && path == kDdrMin) {
+        if (out_lease) {
             out_lease->node_path = path;
             out_lease->value = freq;
+            return true;
         }
         if (!write_file_raw(path, std::to_string(freq))) {
             if (error) *error = "write failed: " + path;
@@ -774,6 +826,7 @@ bool UrccCore::write_node(const std::string& path, const std::string& value,
         if (out_lease && !is_max) {
             out_lease->node_path = path;
             out_lease->value = raw;
+            return true;
         }
         if (!write_file_raw(path, std::to_string(raw))) {
             if (error) *error = "write failed: " + path;
@@ -819,8 +872,8 @@ bool UrccCore::write_node(const std::string& path, const std::string& value,
 
     // 8. Generic validated write within allowed prefixes (reject control chars).
     std::string trimmed = trim_ws(value);
-    if (trimmed.empty()) {
-        if (error) *error = "empty write value";
+    if (trimmed.empty() || has_control_chars(trimmed)) {
+        if (error) *error = "empty or control-char write value";
         return false;
     }
     if (!write_file_raw(path, trimmed)) {
@@ -1013,6 +1066,7 @@ bool UrccCore::apply(uint32_t id, const std::string& value, std::string* error,
         if (out_lease) {
             out_lease->node_path = kKgslDevfreqMin;
             out_lease->value = hz;
+            return true;
         }
         if (!write_file_raw(kKgslDevfreqMin, std::to_string(hz))) {
             if (error) *error = std::string("write failed: ") + kKgslDevfreqMin;
@@ -1169,13 +1223,23 @@ int64_t UrccCore::baseline_floor_for_node(const std::string& node_path) const {
         node_path == "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/min_freq") {
         return kAdreno642LHz.front();
     }
-    if (node_path == kDdrMin) {
-        return kSm7325DdrBw.front();
+    if (starts_with(node_path, "/sys/class/devfreq/") && ends_with(node_path, "/min_freq")) {
+        const size_t slash = node_path.rfind('/');
+        const std::string dir = node_path.substr(0, slash);
+        const auto avail = read_freq_table(dir + "/available_frequencies",
+                                           fallback_opps_for_devfreq(node_path));
+        return avail.empty() ? kSm7325DdrBw.front() : avail.front();
     }
     if (ends_with(node_path, "/core_ctl/min_cpus")) {
-        int64_t min_v = 0, max_v = 0;
-        if (core_ctl_bounds_for_path(node_path, &min_v, &max_v)) {
-            return min_v;
+        int64_t min_v = 0, max_v = 0, stock_def = 0;
+        if (core_ctl_bounds_for_path(node_path, &min_v, &max_v, &stock_def)) {
+            // Snapshot live kernel baseline on first touch (e.g. A52s cpu4=2)
+            // so releasing a boost never drops below stock core_ctl configuration.
+            int64_t cur = 0;
+            if (read_first_i64(node_path, &cur)) {
+                return std::clamp<int64_t>(cur, min_v, max_v);
+            }
+            return stock_def;
         }
     }
     return 0;
@@ -1194,54 +1258,141 @@ void UrccCore::recompute_floor_locked(const std::string& node_path) {
             }
         }
     }
+    // Never write a scaling_min_freq higher than current scaling_max_freq (Thermal HAL ceiling).
+    if (starts_with(node_path, "/sys/devices/system/cpu/cpufreq/") &&
+        ends_with(node_path, "/scaling_min_freq")) {
+        const size_t slash = node_path.rfind('/');
+        const std::string dir = node_path.substr(0, slash);
+        int64_t cur_max = 0;
+        if (read_first_i64(dir + "/scaling_max_freq", &cur_max) && cur_max > 0 && target > cur_max) {
+            const auto avail = read_freq_table(dir + "/scaling_available_frequencies",
+                                               fallback_opps_for_policy(dir));
+            target = clamp_to_max_opp(target, cur_max, avail);
+        }
+    }
     write_file_raw(node_path, std::to_string(target));
+}
+
+void UrccCore::ensure_lease_timer_locked() {
+    if (!mLeaseTimerStarted && !mLeaseStop) {
+        mLeaseTimerStarted = true;
+        mLeaseTimer = std::thread([this]() { this->lease_expiry_loop(); });
+    }
+}
+
+void UrccCore::lease_expiry_loop() {
+    std::unique_lock<std::mutex> lk(mLeaseLock);
+    while (!mLeaseStop) {
+        int64_t earliest = 0;
+        for (const auto& [h, lease] : mLeases) {
+            (void)h;
+            if (lease.expires_at_ms > 0 && (earliest == 0 || lease.expires_at_ms < earliest)) {
+                earliest = lease.expires_at_ms;
+            }
+        }
+        if (earliest == 0) {
+            mLeaseCv.wait(lk, [this]() {
+                if (mLeaseStop) return true;
+                for (const auto& [h, lease] : mLeases) {
+                    (void)h;
+                    if (lease.expires_at_ms > 0) return true;
+                }
+                return false;
+            });
+            continue;
+        }
+        const int64_t now = now_monotonic_ms();
+        if (earliest > now) {
+            mLeaseCv.wait_for(lk, std::chrono::milliseconds(earliest - now));
+            if (mLeaseStop) break;
+        }
+        const int64_t cur = now_monotonic_ms();
+        std::set<std::string> affected;
+        for (auto it = mLeases.begin(); it != mLeases.end();) {
+            if (it->second.expires_at_ms > 0 && it->second.expires_at_ms <= cur) {
+                for (const auto& e : it->second.entries) affected.insert(e.node_path);
+                it = mLeases.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& node : affected) {
+            recompute_floor_locked(node);
+        }
+    }
 }
 
 void UrccCore::record_lease(int32_t handle, const std::vector<LeaseEntry>& entries,
                             int64_t duration_ms) {
-    if (handle <= 0 || entries.empty()) {
+    if (handle <= 0) {
         return;
     }
-    std::lock_guard<std::mutex> guard(mLeaseLock);
-    const int64_t now = now_monotonic_ms();
+    bool notify_timer = false;
+    {
+        std::lock_guard<std::mutex> guard(mLeaseLock);
+        const int64_t now = now_monotonic_ms();
 
-    // Evict expired leases first.
-    std::set<std::string> touched_nodes;
-    for (auto it = mLeases.begin(); it != mLeases.end();) {
-        if (it->second.expires_at_ms > 0 && it->second.expires_at_ms <= now) {
-            for (const auto& e : it->second.entries) touched_nodes.insert(e.node_path);
-            it = mLeases.erase(it);
+        // Evict expired leases first.
+        std::set<std::string> touched_nodes;
+        for (auto it = mLeases.begin(); it != mLeases.end();) {
+            if (it->second.expires_at_ms > 0 && it->second.expires_at_ms <= now) {
+                for (const auto& e : it->second.entries) touched_nodes.insert(e.node_path);
+                it = mLeases.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // If reusing an existing handle, ensure all previously leased nodes are
+        // recomputed so replaced/dropped nodes cannot stay sticky.
+        auto existing = mLeases.find(handle);
+        if (existing != mLeases.end()) {
+            for (const auto& e : existing->second.entries) {
+                touched_nodes.insert(e.node_path);
+            }
+            if (entries.empty()) {
+                mLeases.erase(existing);
+                for (const auto& node : touched_nodes) {
+                    recompute_floor_locked(node);
+                }
+                return;
+            }
+        } else if (entries.empty()) {
+            return;
+        } else if (mLeases.size() >= kMaxActiveLeases) {
+            // Bound total active leases to donor cap (128).
+            auto oldest = mLeases.begin();
+            for (const auto& e : oldest->second.entries) touched_nodes.insert(e.node_path);
+            mLeases.erase(oldest);
+        }
+
+        // Snapshot baseline floor on first touch of each reversible node.
+        ActiveLease lease;
+        lease.expires_at_ms = (duration_ms > 0) ? (now + duration_ms) : 0;
+        for (const auto& e : entries) {
+            if (!is_reversible_floor_node(e.node_path)) continue;
+            if (mBaselineFloors.find(e.node_path) == mBaselineFloors.end()) {
+                mBaselineFloors[e.node_path] = baseline_floor_for_node(e.node_path);
+            }
+            lease.entries.push_back(e);
+            touched_nodes.insert(e.node_path);
+        }
+
+        if (!lease.entries.empty()) {
+            if (lease.expires_at_ms > 0) {
+                ensure_lease_timer_locked();
+                notify_timer = true;
+            }
+            mLeases[handle] = std::move(lease);
         } else {
-            ++it;
+            mLeases.erase(handle);
+        }
+        for (const auto& node : touched_nodes) {
+            recompute_floor_locked(node);
         }
     }
-
-    // Bound total active leases to donor cap (128).
-    if (mLeases.find(handle) == mLeases.end() && mLeases.size() >= kMaxActiveLeases) {
-        auto oldest = mLeases.begin();
-        for (const auto& e : oldest->second.entries) touched_nodes.insert(e.node_path);
-        mLeases.erase(oldest);
-    }
-
-    // Snapshot baseline floor on first touch of each reversible node.
-    ActiveLease lease;
-    lease.expires_at_ms = (duration_ms > 0) ? (now + duration_ms) : 0;
-    for (const auto& e : entries) {
-        if (!is_reversible_floor_node(e.node_path)) continue;
-        if (mBaselineFloors.find(e.node_path) == mBaselineFloors.end()) {
-            // Use the hardware floor as baseline so concurrent pre-boosted
-            // values cannot become permanently sticky.
-            mBaselineFloors[e.node_path] = baseline_floor_for_node(e.node_path);
-        }
-        lease.entries.push_back(e);
-        touched_nodes.insert(e.node_path);
-    }
-
-    if (!lease.entries.empty()) {
-        mLeases[handle] = std::move(lease);
-    }
-    for (const auto& node : touched_nodes) {
-        recompute_floor_locked(node);
+    if (notify_timer) {
+        mLeaseCv.notify_one();
     }
 }
 

@@ -10,11 +10,13 @@
 #define OPLUS_URCC_URCCCORE_H
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace aidl::vendor::oplus::hardware::urcc::impl::oplus {
@@ -106,6 +108,7 @@ class UrccCore {
     static bool parse_gpu_busy_percent(const std::string& raw, int64_t* out_percent);
     static bool parse_touch_boost_value(const std::string& raw, int* out_enable);
     static bool is_safe_path(const std::string& path);
+    static bool has_control_chars(const std::string& value);
 
   private:
     struct ActiveLease {
@@ -124,6 +127,8 @@ class UrccCore {
     std::string read_screen_off_state() const;
     void recompute_floor_locked(const std::string& node_path);
     int64_t baseline_floor_for_node(const std::string& node_path) const;
+    void ensure_lease_timer_locked();
+    void lease_expiry_loop();
     static int64_t now_monotonic_ms();
 
     std::string mSysfsRoot;
@@ -135,8 +140,12 @@ class UrccCore {
     std::atomic<int32_t> mFpsgoOnOff{0};
 
     mutable std::mutex mLeaseLock;
+    std::condition_variable mLeaseCv;
     std::map<int32_t, ActiveLease> mLeases;
     std::map<std::string, int64_t> mBaselineFloors;
+    bool mLeaseStop = false;
+    bool mLeaseTimerStarted = false;
+    std::thread mLeaseTimer;
 };
 
 }  // namespace aidl::vendor::oplus::hardware::urcc::impl::oplus

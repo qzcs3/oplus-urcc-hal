@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use urcc_service::core::{fill_state, ResState, UrccCore};
+use urcc_service::core::{fill_state, LeaseEntry, LeaseManager, ResState, UrccCore};
 use urcc_service::io_shim as io;
 
 use crate::wire::*;
@@ -39,6 +39,7 @@ const CPU_THERMAL_TEMP: &str = "/sys/class/thermal/thermal_zone44/temp";
 
 pub struct RequestParcel {
     pub req_type: i32,
+    pub duration: i64,
     pub handle: i32,
     pub items: Vec<RequestItem>,
 }
@@ -100,6 +101,7 @@ pub struct Service {
     res_callbacks: Mutex<HashMap<i32, CallbackRef>>,
     thermal_callbacks: Mutex<HashMap<i32, CallbackRef>>,
     properties: Mutex<HashMap<String, String>>,
+    leases: LeaseManager,
     next_handle: AtomicI32,
     running: AtomicBool,
     callback_class: usize,
@@ -113,6 +115,7 @@ impl Service {
             res_callbacks: Mutex::new(HashMap::new()),
             thermal_callbacks: Mutex::new(HashMap::new()),
             properties: Mutex::new(HashMap::new()),
+            leases: LeaseManager::new(""),
             next_handle: AtomicI32::new(1),
             running: AtomicBool::new(true),
             callback_class: define_callback_class() as usize,
@@ -203,7 +206,7 @@ fn res_sampler_loop(state: usize) {
         }
         let sample = sample_once();
         let snapshot: Vec<(i32, CallbackRef)> = {
-            let callbacks = svc.res_callbacks.lock().unwrap();
+            let callbacks = svc.res_callbacks.lock().unwrap_or_else(|p| p.into_inner());
             callbacks.iter().map(|(k, v)| (*k, v.copy())).collect()
         };
         let mut dead = Vec::new();
@@ -214,7 +217,7 @@ fn res_sampler_loop(state: usize) {
         }
         drop(snapshot);
         if !dead.is_empty() {
-            let mut callbacks = svc.res_callbacks.lock().unwrap();
+            let mut callbacks = svc.res_callbacks.lock().unwrap_or_else(|p| p.into_inner());
             for handle in dead {
                 let _ = callbacks.remove(&handle);
             }
@@ -246,7 +249,7 @@ fn thermal_sampler_loop(state: usize) {
         }
         let sample: Vec<ResState> = ids.iter().map(|id| fill_state(*id)).collect();
         let snapshot: Vec<(i32, CallbackRef)> = {
-            let callbacks = svc.thermal_callbacks.lock().unwrap();
+            let callbacks = svc.thermal_callbacks.lock().unwrap_or_else(|p| p.into_inner());
             callbacks.iter().map(|(k, v)| (*k, v.copy())).collect()
         };
         let mut dead = Vec::new();
@@ -257,7 +260,7 @@ fn thermal_sampler_loop(state: usize) {
         }
         drop(snapshot);
         if !dead.is_empty() {
-            let mut callbacks = svc.thermal_callbacks.lock().unwrap();
+            let mut callbacks = svc.thermal_callbacks.lock().unwrap_or_else(|p| p.into_inner());
             for handle in dead {
                 let _ = callbacks.remove(&handle);
             }
@@ -309,7 +312,7 @@ pub unsafe extern "C" fn on_transact(
         11 => dispatch_uah_notify_ext(in_parcel, out_parcel),
         12 => dispatch_set_related_sys_info(in_parcel, out_parcel),
         13 => dispatch_rule_ctl(in_parcel, out_parcel),
-        14 => dispatch_res_ctl_request_bypass(in_parcel),
+        14 => dispatch_res_ctl_request_bypass(svc, in_parcel),
         TRANSACTION_GET_INTERFACE_VERSION => {
             write_ok_status(out_parcel).and_then(|()| write_i32(out_parcel, 1))
         }
@@ -343,7 +346,11 @@ fn read_request_parcel(in_parcel: *const AParcel) -> Result<RequestParcel, Binde
 fn read_request_parcel_inner(in_parcel: *const AParcel) -> Result<(RequestParcel, *mut AIBinder), BinderStatus> {
     let (p_start, p_size) = read_parcelable_header(in_parcel)?;
     let req_type = read_i32(in_parcel)?;
-    let len = read_i32(in_parcel)?.max(0);
+    let raw_len = read_i32(in_parcel)?;
+    if raw_len > MAX_PARCEL_ARRAY_LEN {
+        return Err(-22); // STATUS_BAD_VALUE
+    }
+    let len = raw_len.max(0);
     let mut items = Vec::with_capacity(len as usize);
     for _ in 0..len {
         let (i_start, i_size) = read_parcelable_header(in_parcel)?;
@@ -359,7 +366,7 @@ fn read_request_parcel_inner(in_parcel: *const AParcel) -> Result<(RequestParcel
     let _prio = read_i32(in_parcel)?;
     let _calling_pid = read_i32(in_parcel)?;
     let _calling_uid = read_i32(in_parcel)?;
-    let _duration = read_i64(in_parcel)?;
+    let duration = read_i64(in_parcel)?;
     let _params = read_string_array(in_parcel)?;
     let handle = read_i32(in_parcel)?;
     let callback = read_strong_binder(in_parcel)?;
@@ -367,10 +374,10 @@ fn read_request_parcel_inner(in_parcel: *const AParcel) -> Result<(RequestParcel
     let _identity = read_string(in_parcel)?;
     let _other_data = read_byte_array(in_parcel)?;
     finish_parcelable(in_parcel, p_start, p_size)?;
-    Ok((RequestParcel { req_type, handle, items }, callback))
+    Ok((RequestParcel { req_type, duration, handle, items }, callback))
 }
 
-fn apply_request(items: &[RequestItem]) -> usize {
+fn apply_request(items: &[RequestItem], mut out_leases: Option<&mut Vec<LeaseEntry>>) -> usize {
     let mut applied = 0usize;
     for item in items {
         log(
@@ -381,14 +388,22 @@ fn apply_request(items: &[RequestItem]) -> usize {
         if item.res_value.is_empty() {
             continue;
         }
-        if item.res_path.starts_with('/') {
-            if UrccCore::write_node(&item.res_path, &item.res_value) {
-                applied += 1;
-            }
-            continue;
-        }
-        if UrccCore::apply(item.res_id as u32, &item.res_value).is_ok() {
+        let mut lease: Option<LeaseEntry> = None;
+        let lease_arg = if out_leases.is_some() {
+            Some(&mut lease)
+        } else {
+            None
+        };
+        let ok = if item.res_path.starts_with('/') {
+            UrccCore::write_node_with_lease(&item.res_path, &item.res_value, lease_arg).is_ok()
+        } else {
+            UrccCore::apply_with_lease(item.res_id as u32, &item.res_value, lease_arg).is_ok()
+        };
+        if ok {
             applied += 1;
+            if let (Some(list), Some(entry)) = (out_leases.as_deref_mut(), lease) {
+                list.push(entry);
+            }
         }
     }
     applied
@@ -396,16 +411,21 @@ fn apply_request(items: &[RequestItem]) -> usize {
 
 fn dispatch_res_ctl_request(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let request = read_request_parcel(in_parcel)?;
-    apply_request(&request.items);
     let handle = if request.handle > 0 { request.handle } else { svc.next_handle() };
+    let mut leases = Vec::new();
+    apply_request(&request.items, Some(&mut leases));
+    if !leases.is_empty() || request.handle > 0 {
+        let duration = if request.duration == 0x7fff_ffff { 0 } else { request.duration };
+        svc.leases.record_lease(handle, leases, duration);
+    }
     write_ok_status(out)?;
     write_i32(out, handle)
 }
 
 fn dispatch_res_ctl_release(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let handle = read_i32(in_parcel)?;
-    let removed = { svc.res_callbacks.lock().unwrap().remove(&handle) };
-    drop(removed);
+    // Donor liburcccore.so::urccResCtlRelease only releases resource leases, never callbacks.
+    svc.leases.release_lease(handle);
     write_ok_status(out)?;
     write_i32(out, 0)
 }
@@ -479,17 +499,13 @@ fn dispatch_res_state_request(in_parcel: *const AParcel, out: *mut AParcel) -> D
     for item in &request.items {
         if item.res_path.starts_with('/') {
             let raw = UrccCore::read_node(&item.res_path);
-            let (val, desc) = if raw.trim().parse::<i64>().is_ok() {
-                (raw.trim().to_string(), item.res_path.clone())
-            } else {
-                ("0".to_string(), format!("{} {}", item.res_path, raw))
-            };
+            let val = if raw.is_empty() { "-1".to_string() } else { raw };
             results.push(ResState {
                 res_id: item.res_id,
                 event_id: 0,
                 res_value: val,
                 res_path: "0".to_string(),
-                desc,
+                desc: item.res_path.clone(),
             });
         } else {
             results.push(fill_state(item.res_id as u32));
@@ -521,7 +537,10 @@ fn dispatch_res_listening_register(svc: &Service, in_parcel: *const AParcel, out
         return write_i32(out, -1);
     }
     let handle = svc.next_handle();
-    svc.res_callbacks.lock().unwrap().insert(handle, CallbackRef(effective));
+    svc.res_callbacks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(handle, CallbackRef(effective));
     svc.ensure_res_sampler();
     write_ok_status(out)?;
     write_i32(out, handle)
@@ -529,7 +548,7 @@ fn dispatch_res_listening_register(svc: &Service, in_parcel: *const AParcel, out
 
 fn dispatch_res_listening_unregister(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let handle = read_i32(in_parcel)?;
-    let removed = { svc.res_callbacks.lock().unwrap().remove(&handle) };
+    let removed = { svc.res_callbacks.lock().unwrap_or_else(|p| p.into_inner()).remove(&handle) };
     drop(removed);
     write_ok_status(out)?;
     write_i32(out, 0)
@@ -550,10 +569,15 @@ fn dispatch_property_get(svc: &Service, in_parcel: *const AParcel, out: *mut APa
     let key = read_string(in_parcel)?.unwrap_or_default();
     let value = if is_allowed_vendor_prop(&key) {
         io::property_get(&key)
-            .or_else(|| svc.properties.lock().unwrap().get(&key).cloned())
+            .or_else(|| svc.properties.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned())
             .unwrap_or_default()
     } else {
-        svc.properties.lock().unwrap().get(&key).cloned().unwrap_or_default()
+        svc.properties
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
     };
     write_ok_status(out)?;
     write_string(out, &value)
@@ -567,7 +591,7 @@ fn dispatch_property_set(svc: &Service, in_parcel: *const AParcel, out: *mut APa
         return write_i32(out, -1);
     }
     {
-        let mut props = svc.properties.lock().unwrap();
+        let mut props = svc.properties.lock().unwrap_or_else(|p| p.into_inner());
         if props.len() >= 128 && !props.contains_key(&key) {
             if let Some(first) = props.keys().next().cloned() {
                 props.remove(&first);
@@ -593,7 +617,10 @@ fn dispatch_thermal_listening_register(svc: &Service, in_parcel: *const AParcel,
         return write_i32(out, -1);
     }
     let handle = svc.next_handle();
-    svc.thermal_callbacks.lock().unwrap().insert(handle, CallbackRef(callback));
+    svc.thermal_callbacks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(handle, CallbackRef(callback));
     svc.ensure_thermal_sampler();
     write_ok_status(out)?;
     write_i32(out, handle)
@@ -601,19 +628,22 @@ fn dispatch_thermal_listening_register(svc: &Service, in_parcel: *const AParcel,
 
 fn dispatch_thermal_listening_unregister(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let handle = read_i32(in_parcel)?;
-    let removed = { svc.thermal_callbacks.lock().unwrap().remove(&handle) };
+    let removed = {
+        svc.thermal_callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&handle)
+    };
     drop(removed);
     write_ok_status(out)?;
     write_i32(out, 0)
 }
 
 fn dispatch_uah_notify_ext(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
-    let src = read_i32(in_parcel)?;
-    let typ = read_i32(in_parcel)?;
+    // Verified in donor vendor.oplus.hardware.urcc-service: pure no-op returning 0.
+    let _src = read_i32(in_parcel)?;
+    let _typ = read_i32(in_parcel)?;
     let _data = read_int32_array(in_parcel)?;
-    if src == RULE_CTRL_SCREEN_STATUS {
-        UrccCore::set_screen_off(typ == 0);
-    }
     write_ok_status(out)?;
     write_i32(out, 0)
 }
@@ -628,7 +658,11 @@ fn dispatch_set_related_sys_info(in_parcel: *const AParcel, out: *mut AParcel) -
 fn dispatch_rule_ctl(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let typ = read_i32(in_parcel)?;
     let rule = read_i32(in_parcel)?;
-    let len = read_i32(in_parcel)?.max(0);
+    let raw_len = read_i32(in_parcel)?;
+    if raw_len > MAX_PARCEL_ARRAY_LEN {
+        return Err(-22); // STATUS_BAD_VALUE
+    }
+    let len = raw_len.max(0);
     let mut items = Vec::with_capacity(len as usize);
     for _ in 0..len {
         let (i_start, i_size) = read_parcelable_header(in_parcel)?;
@@ -645,14 +679,23 @@ fn dispatch_rule_ctl(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchRe
     } else if typ == RULE_CTRL_POWER_MODE {
         UrccCore::set_power_mode(rule);
     }
-    apply_request(&items);
+    apply_request(&items, None);
     write_ok_status(out)?;
     write_i32(out, 0)
 }
 
 /// Oneway transaction (txn 14): no reply parcel written.
-fn dispatch_res_ctl_request_bypass(in_parcel: *const AParcel) -> DispatchResult {
+fn dispatch_res_ctl_request_bypass(svc: &Service, in_parcel: *const AParcel) -> DispatchResult {
     let request = read_request_parcel(in_parcel)?;
-    apply_request(&request.items);
+    let mut leases = Vec::new();
+    apply_request(&request.items, Some(&mut leases));
+    if !leases.is_empty() || request.handle > 0 {
+        let handle = if request.handle > 0 { request.handle } else { svc.next_handle() };
+        let mut duration = if request.duration == 0x7fff_ffff { 0 } else { request.duration };
+        if request.handle <= 0 && duration <= 0 {
+            duration = 5000;
+        }
+        svc.leases.record_lease(handle, leases, duration);
+    }
     Ok(())
 }

@@ -132,11 +132,16 @@ void test_parsers_and_sanitizers() {
     check(!UrccCore::is_valid_cpuset_mask("5-2"), "cpuset rejects inverted range");
     check(!UrccCore::is_valid_cpuset_mask(""), "cpuset rejects empty");
 
-    // Path safety
+    // Path safety & overflow-free snap_to_table
     check(!UrccCore::is_safe_path("/sys/devices/../etc/passwd"), "rejects .. traversal");
     check(!UrccCore::is_safe_path("relative/node"), "rejects relative path");
     check(!UrccCore::is_safe_path("/sys/devices/\\bad"), "rejects backslash");
     check(UrccCore::is_safe_path("/sys/class/kgsl/kgsl-3d0/devfreq/min_freq"), "accepts clean kgsl path");
+    check(UrccCore::snap_to_table(INT64_MIN, p0) == 300000, "snap_to_table INT64_MIN no overflow");
+    check(UrccCore::snap_to_table(INT64_MAX, p0) == 1804800, "snap_to_table INT64_MAX no overflow");
+    check(UrccCore::has_control_chars("10\x01"), "detects control char 0x01");
+    check(UrccCore::has_control_chars("10\n20"), "detects embedded newline");
+    check(!UrccCore::has_control_chars("94\t94"), "allows tab in WALT pair");
 }
 
 void test_fixture_reads_writes_and_leases() {
@@ -183,6 +188,15 @@ void test_fixture_reads_writes_and_leases() {
     write_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/available_frequencies",
                   "762 1720 2086 2597 2929 3879 5161 5931 6515 7980 8136\n");
     write_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/min_freq", "762\n");
+    write_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/max_freq", "8136\n");
+    write_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/available_frequencies",
+                  "2288 4577 7110 9155 12298 14236 16265\n");
+    write_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/min_freq", "2288\n");
+    write_fixture(tmp, "/sys/class/devfreq/1d84000.ufshc/available_frequencies",
+                  "75000000 300000000\n");
+    write_fixture(tmp, "/sys/class/devfreq/1d84000.ufshc/min_freq", "75000000\n");
+    write_fixture(tmp, "/sys/class/kgsl/kgsl-3d0/max_gpuclk", "560000000\n");
+    write_fixture(tmp, "/sys/devices/system/cpu/cpu4/online", "1\n");
 
     write_fixture(tmp, "/proc/sys/kernel/sched_upmigrate", "94\t94\n");
     write_fixture(tmp, "/proc/sys/kernel/sched_downmigrate", "65\t85\n");
@@ -231,45 +245,98 @@ void test_fixture_reads_writes_and_leases() {
     core.set_screen_off(true);
     check(core.read(0x01060000u) == "1", "screen_off via ruleCtl OFF == 1");
 
-    // Writes with SM7325 OPP snapping & lease restoration
+    // Writes with SM7325 OPP snapping, atomic stacked leases (no transient dip), & restoration
     LeaseEntry l1, l2;
     check(core.apply(0x01010020u, "1950000", &err, &l1), "apply policy4 min 1950000");
+    core.record_lease(10, {l1}, 0);
     check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq") == "1900800",
           "policy4 1950000 snapped to 1900800");
-    core.record_lease(10, {l1}, 0);
 
+    // Lower concurrent request MUST NOT dip sysfs below active higher lease!
     check(core.apply(0x01010020u, "1300000", &err, &l2), "apply policy4 min 1300000");
+    check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq") == "1900800",
+          "deferred floor apply causes zero transient dip below 1900800");
     core.record_lease(11, {l2}, 0);
-    // Recompute keeps the max of active leases (1900800 > 1344000)!
     check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq") == "1900800",
           "stacked leases hold max floor 1900800");
-    core.release_lease(10);
+
+    // Reusing handle 10 for policy7 MUST release policy4 from handle 10 (dropping to handle 11's 1344000)!
+    LeaseEntry l7;
+    check(core.apply(0x01010030u, "2035200", &err, &l7), "apply policy7 min 2035200");
+    core.record_lease(10, {l7}, 0);
     check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq") == "1344000",
-          "releasing higher lease drops floor to remaining lease 1344000");
+          "reusing handle 10 for policy7 drops policy4 to handle 11 (1344000)");
+    check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq") == "2035200",
+          "reusing handle 10 boosts policy7 to 2035200");
+    core.release_lease(10);
+    check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq") == "806400",
+          "releasing handle 10 restores policy7 baseline 806400");
     core.release_lease(11);
     check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq") == "691200",
           "releasing final lease restores SM7325 policy4 baseline 691200");
 
+    // Thermal ceiling clamp during recompute_floor_locked
+    {
+        LeaseEntry lhi, llo;
+        check(core.apply(0x01010020u, "2054400", &err, &lhi), "apply policy4 2054400");
+        check(core.apply(0x01010020u, "1900800", &err, &llo), "apply policy4 1900800");
+        core.record_lease(12, {lhi}, 0);
+        core.record_lease(13, {llo}, 0);
+        write_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", "1516800\n");
+        core.release_lease(12);
+        check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq") == "1516800",
+              "recompute clamps scaling_min_freq <= current thermal scaling_max_freq");
+        core.release_lease(13);
+        write_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", "2400000\n");
+    }
+
     // GPU MHz write snapped to Adreno 642L 450000000 Hz + release restores 180000000
     LeaseEntry lgpu;
     check(core.apply(0x010200c0u, "440", &err, &lgpu), "apply GPU min 440MHz");
+    core.record_lease(20, {lgpu}, 0);
     check(read_fixture(tmp, "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq") == "450000000",
           "GPU 440MHz snapped to 450000000 Hz");
-    core.record_lease(20, {lgpu}, 0);
     core.release_lease(20);
     check(read_fixture(tmp, "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq") == "180000000",
           "GPU release restores 180000000 Hz");
 
-    // Timed lease expiration
+    // Automatic timed lease expiration WITHOUT manual purge_expired_leases()
     LeaseEntry ltimed;
     check(core.apply(0x01030fc0u, "5000", &err, &ltimed), "apply DDR boost 5000");
+    core.record_lease(30, {ltimed}, 40);
     check(read_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/min_freq") == "5161",
           "DDR 5000 snapped to 5161");
-    core.record_lease(30, {ltimed}, 25);
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
-    core.purge_expired_leases();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     check(read_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/min_freq") == "762",
-          "expired DDR lease restores 762");
+          "timed DDR lease auto-expires and restores 762 without manual purge");
+    check(core.active_lease_count() == 0, "active lease count == 0 after auto-expiry");
+
+    // LLCC & UFS devfreq reversible leases
+    LeaseEntry lllcc, lufs;
+    check(core.write_node("/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/min_freq", "10000", &err, &lllcc),
+          "apply LLCC boost 10000");
+    check(core.write_node("/sys/class/devfreq/1d84000.ufshc/min_freq", "300000000", &err, &lufs),
+          "apply UFS boost 300MHz");
+    core.record_lease(31, {lllcc, lufs}, 0);
+    check(read_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/min_freq") == "9155",
+          "LLCC 10000 snapped to 9155");
+    check(read_fixture(tmp, "/sys/class/devfreq/1d84000.ufshc/min_freq") == "300000000",
+          "UFS boosted to 300000000");
+    core.release_lease(31);
+    check(read_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/min_freq") == "2288",
+          "LLCC release restores 2288");
+    check(read_fixture(tmp, "/sys/class/devfreq/1d84000.ufshc/min_freq") == "75000000",
+          "UFS release restores 75000000");
+
+    // core_ctl gold min_cpus lease restores live A52s stock baseline (2), NOT 0!
+    LeaseEntry lcc;
+    check(core.apply(0x01010b20u, "3", &err, &lcc), "apply gold min_cpus 3");
+    core.record_lease(32, {lcc}, 0);
+    check(read_fixture(tmp, "/sys/devices/system/cpu/cpu4/core_ctl/min_cpus") == "3",
+          "gold min_cpus boosted to 3");
+    core.release_lease(32);
+    check(read_fixture(tmp, "/sys/devices/system/cpu/cpu4/core_ctl/min_cpus") == "2",
+          "gold min_cpus release restores live A52s stock baseline 2 (not 0)");
 
     // WALT scheduler writes
     check(core.apply(0x010112f0u, "enable 1", &err), "touch boost enable 1");
@@ -289,16 +356,30 @@ void test_fixture_reads_writes_and_leases() {
     check(core.apply(0x01010ba0u, "8", &err), "core_ctl gold max 8 clamps to 3");
     check(read_fixture(tmp, "/sys/devices/system/cpu/cpu4/core_ctl/max_cpus") == "3", "gold max_cpus == 3");
 
-    // Thermal ceiling no-op safety (never modifies scaling_max_freq)
+    // Thermal ceiling no-op safety (never modifies scaling_max_freq, devfreq max_freq, or max_gpuclk)
     check(core.apply(0x010100a0u, "300000", &err), "scaling_max_freq no-op accepted");
     check(read_fixture(tmp, "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") == "1804800",
           "scaling_max_freq untouched by URCC");
+    check(core.write_node("/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/max_freq", "762", &err),
+          "devfreq max_freq no-op accepted");
+    check(read_fixture(tmp, "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/max_freq") == "8136",
+          "devfreq max_freq untouched by URCC");
+    check(core.write_node("/sys/class/kgsl/kgsl-3d0/max_gpuclk", "180000000", &err),
+          "kgsl max_gpuclk no-op accepted");
+    check(read_fixture(tmp, "/sys/class/kgsl/kgsl-3d0/max_gpuclk") == "560000000",
+          "kgsl max_gpuclk untouched by URCC");
 
-    // Disallowed / traversal path rejected
+    // Disallowed / traversal / hotplug / control-char writes rejected
     check(!core.write_node("/sys/devices/system/cpu/cpufreq/../../../etc/hosts", "1", &err),
           "traversal write rejected");
+    check(!core.write_node("/sys/devices/system/cpu/cpu4/online", "0", &err),
+          "CPU hotplug online write rejected");
+    check(read_fixture(tmp, "/sys/devices/system/cpu/cpu4/online") == "1",
+          "CPU4 online untouched");
     check(!core.write_node("/sys/class/devfreq/13000000.mali/min_freq", "100", &err),
           "MTK mali path rejected");
+    check(!core.write_node("/dev/cpuctl/top-app/cpu.uclamp.min", "10\x01", &err),
+          "control-char generic write rejected");
     check(!core.write_node("/dev/cpuset/foreground/cpus", "0-9", &err),
           "invalid cpuset rejected");
     check(core.write_node("/dev/cpuset/foreground/cpus", "0-5", &err),

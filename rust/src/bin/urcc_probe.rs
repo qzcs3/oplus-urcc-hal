@@ -272,13 +272,12 @@ fn main() {
     // 1: urccInit
     probe.run("urccInit", 1, |_| (), |_| true);
 
-    // 7: urccPropertyGet("ro.hardware") must return the platform's hardware
-    // property value (qcom on SM7325 / A52s 5G).
+    // 7: urccPropertyGet must block platform neverallow properties (e.g. ro.boot.serialno -> "").
     probe.run(
-        "urccPropertyGet(ro.hardware)==qcom",
+        "urccPropertyGet(ro.boot.serialno)==empty",
         7,
-        |in_p| { write_string(in_p, "ro.hardware").ok(); },
-        |out| read_string(out).unwrap_or(None).unwrap_or_default() == "qcom",
+        |in_p| { write_string(in_p, "ro.boot.serialno").ok(); },
+        |out| read_string(out).unwrap_or(None).unwrap_or_default().is_empty(),
     );
 
     // 4: urccResStateRequest with an empty resource list, answered with the
@@ -327,6 +326,7 @@ fn main() {
 
     // 2: urccResCtlRequest: set CPU_CORE_CTL_MAX_CPUS_PRIME (0x01010bb0) to
     // its current value (a no-op write that proves the write path resolves).
+    let mut ctl_handle: i32 = -1;
     probe.run(
         "urccResCtlRequest(max_cpus_prime, handle>0)",
         2,
@@ -337,19 +337,20 @@ fn main() {
                 .to_string();
             write_request_parcel(in_p, 1, &[(0x0101_0bb0, Box::leak(cur.into_boxed_str()), "")], ptr::null_mut());
         },
-        |out| read_i32(out).unwrap_or(-1) > 0,
+        |out| {
+            ctl_handle = read_i32(out).unwrap_or(-1);
+            ctl_handle > 0
+        },
     );
 
-    // 13: urccRuleCtl(1, 1, [UrccRequestData]): the same apply path.
+    // 13: urccRuleCtl(1, 1, []): screen ON state update (non-mutating on core_ctl).
     probe.run(
         "urccRuleCtl",
         13,
         |in_p| {
-            write_i32(in_p, 1).ok(); // type
-            write_i32(in_p, 1).ok(); // rule
-            // UrccRequestData[]
-            write_i32(in_p, 1).ok(); // length
-            write_request_data(in_p, 0x0101_0b10, "4", ""); // MIN_CPUS_SILVER
+            write_i32(in_p, 1).ok(); // type = RULE_CTRL_SCREEN_STATUS
+            write_i32(in_p, 1).ok(); // rule = screen ON
+            write_i32(in_p, 0).ok(); // empty UrccRequestData[]
         },
         |out| read_i32(out).unwrap_or(-1) == 0,
     );
@@ -361,7 +362,7 @@ fn main() {
         let mut out_parcel: *mut AParcel = ptr::null_mut();
         let prep = unsafe { AIBinder_prepareTransaction(probe.binder, &mut in_parcel) };
         if prep == STATUS_OK && !in_parcel.is_null() {
-            write_request_parcel(in_parcel, 1, &[(0x0101_0b10, "4", "")], ptr::null_mut());
+            write_request_parcel(in_parcel, 1, &[], ptr::null_mut());
             let rc = unsafe {
                 AIBinder_transact(
                     probe.binder,
@@ -501,11 +502,11 @@ fn main() {
             probe.failures += 1;
         }
 
-        // 3: urccResCtlRelease(handle)
+        // 3: urccResCtlRelease(ctl_handle) — release the control request handle, not the listener handle.
         probe.run(
             "urccResCtlRelease",
             3,
-            |in_p| { write_i32(in_p, handle).ok(); },
+            |in_p| { write_i32(in_p, ctl_handle).ok(); },
             |out| read_i32(out).unwrap_or(-1) == 0,
         );
 

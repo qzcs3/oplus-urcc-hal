@@ -150,8 +150,9 @@ int main() {
             0x010108a0,  // CPU_FREQ_TARGET_LOAD_SILVER
             0x01010f80,  // CPU_SCHED_UPMIGRATE
             0x01030fc0,  // MEM_DCVS_DDR_BOOST_FREQ
-            0x01050040,  // THERMAL_ZONE_TYPE (non-numeric -> res_Value="0", desc has cpuss-0-usr)
+            0x01050040,  // THERMAL_ZONE_TYPE (string -> res_Value == "cpuss-0-usr")
             0x01060000,  // MISC_SCREEN_OFF_STATE (via DRM/backlight)
+            0x010115b0,  // CPU_CPUSET_FOREGROUND_CPUS (string -> e.g. "0-6")
         };
         for (int32_t id : ids) {
             UrccRequestData d;
@@ -159,26 +160,30 @@ int main() {
             req.mUrccRequestData.push_back(d);
         }
         std::vector<UrccRequestData> out;
-        expect(proxy->urccResStateRequest(req, &out).isOk() && out.size() == 13,
-               "live SM7325 multi-resource state query returned 13 items");
-        bool all_stoi = true;
+        expect(proxy->urccResStateRequest(req, &out).isOk() && out.size() == 14,
+               "live SM7325 multi-resource state query returned 14 items");
+        bool all_non_null = true;
         for (const auto& item : out) {
-            if (!is_stoi_safe(item.res_Value) || !is_stoi_safe(item.res_Path)) {
-                all_stoi = false;
+            if (!item.res_Value.has_value() || item.res_Value->empty() ||
+                !is_stoi_safe(item.res_Path)) {
+                all_non_null = false;
             }
             std::cout << "  LIVE res=0x" << std::hex << item.res_Id << std::dec
                       << " val=" << item.res_Value.value_or("<null>")
                       << " desc=" << item.desc.value_or("<null>") << "\n";
         }
-        expect(all_stoi, "every returned UrccRequestData has non-null stoi-safe res_Value & res_Path");
-        if (out.size() == 13) {
+        expect(all_non_null, "every returned UrccRequestData has non-null res_Value & stoi-safe res_Path");
+        if (out.size() == 14) {
             expect(*out[1].res_Value == "180", "live GPU min MHz == 180");
             expect(*out[2].res_Value == "560", "live GPU max MHz == 560");
             expect(*out[6].res_Value == "4", "live silver active_cpus == 4");
-            expect(out[11].desc.has_value() && out[11].desc->find("cpuss-0-usr") != std::string::npos,
-                   "live thermal_zone44 type == cpuss-0-usr");
+            expect(*out[11].res_Value == "cpuss-0-usr",
+                   "live thermal_zone44 type preserved in res_Value == cpuss-0-usr");
             expect(*out[12].res_Value == "0" || *out[12].res_Value == "1",
                    "live screen_off read from DRM/backlight without popen");
+            expect(out[13].res_Value->find('-') != std::string::npos ||
+                       is_stoi_safe(out[13].res_Value),
+                   "live cpuset foreground mask preserved in res_Value");
         }
     }
 
@@ -206,12 +211,39 @@ int main() {
                "urccResCtlRelease succeeds");
     }
 
-    // 7. Oneway bypass + uahNotifyExt + setRelatedSysInfo
+    // 7. Oneway bypass (timed auto-expiry) + uahNotifyExt (pure no-op) + setRelatedSysInfo
     {
-        UrccRequestParcel req;
-        expect(proxy->uahResCtlRequestBypass(req).isOk(), "oneway uahResCtlRequestBypass OK");
         int32_t rc = -1;
+        // Set screen ON via urccRuleCtl, then verify uahNotifyExt(1, 0, {}) does NOT flip it OFF!
+        expect(proxy->urccRuleCtl(1, 1, {}, &rc).isOk() && rc == 0, "urccRuleCtl(1, 1) screen ON");
         expect(proxy->uahNotifyExt(1, 0, {}, &rc).isOk() && rc == 0, "uahNotifyExt OK");
+        UrccRequestParcel sreq;
+        UrccRequestData sd;
+        sd.res_Id = 0x01060000;  // MISC_SCREEN_OFF_STATE
+        sreq.mUrccRequestData.push_back(sd);
+        std::vector<UrccRequestData> sout;
+        expect(proxy->urccResStateRequest(sreq, &sout).isOk() && sout.size() == 1 &&
+               *sout[0].res_Value == "0",
+               "uahNotifyExt(1,0) does not corrupt screen-on state");
+
+        // Timed oneway bypass auto-expires without urccResCtlRelease
+        UrccRequestParcel req;
+        req.duration = 100;
+        UrccRequestData d;
+        d.res_Id = 0x01030fc0;  // MEM_DCVS_DDR_BOOST_FREQ
+        d.res_Value = std::string("2086");
+        req.mUrccRequestData.push_back(d);
+        expect(proxy->uahResCtlRequestBypass(req).isOk(), "oneway uahResCtlRequestBypass OK");
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        UrccRequestParcel dreq;
+        UrccRequestData dd;
+        dd.res_Id = 0x01030fc0;
+        dreq.mUrccRequestData.push_back(dd);
+        std::vector<UrccRequestData> dout;
+        expect(proxy->urccResStateRequest(dreq, &dout).isOk() && dout.size() == 1 &&
+               *dout[0].res_Value == "762",
+               "timed oneway DDR boost auto-expired back to 762");
+
         expect(proxy->setRelatedSysInfo(0, {1, 2, 3}, &rc).isOk() && rc == 0,
                "setRelatedSysInfo OK");
     }
@@ -229,16 +261,20 @@ int main() {
                "urccPropertyGet blocks platform neverallow prop (returns empty)");
     }
 
-    // 9. Callback registration (2nd parameter IUrccCallback) + live delivery + unregister
+    // 9. Callback registration (2nd parameter IUrccCallback) + handle isolation + live delivery
     {
         auto cb = ndk::SharedRefBase::make<TestCallback>();
         UrccRequestParcel req;
         int32_t h = -1;
         expect(proxy->urccResListeningRegister(req, cb, &h).isOk() && h > 0,
                "urccResListeningRegister returns positive handle");
+        // Calling urccResCtlRelease(h) MUST NOT unregister the listener callback!
+        int32_t rel_rc = -1;
+        expect(proxy->urccResCtlRelease(h, &rel_rc).isOk() && rel_rc == 0,
+               "urccResCtlRelease(listener_handle) OK");
         std::this_thread::sleep_for(std::chrono::milliseconds(650));
         expect(cb->count() >= 1 && cb->last_size() == 4,
-               "IUrccCallback received >=1 live 4-item telemetry callback");
+               "IUrccCallback still received >=1 live 4-item telemetry callback after urccResCtlRelease");
         int32_t unreg_rc = -1;
         expect(proxy->urccResListeningUnRegister(h, &unreg_rc).isOk() && unreg_rc == 0,
                "urccResListeningUnRegister OK");

@@ -7,10 +7,16 @@
 //   - Zero MediaTek/Transsion nodes, zero popen()/dumpsys calls.
 //   - Strictly std::stoi-safe numeric strings in res_Value and res_Path ("0").
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::io_shim as io;
 use crate::table::{self, Kind};
+
+const MAX_ACTIVE_LEASES: usize = 128;
 
 const CORE_CTL: [&str; 4] = [
     "/sys/devices/system/cpu/cpu0/core_ctl",
@@ -49,9 +55,9 @@ const CPU_BOOST_TOUCH: &str = "/sys/devices/system/cpu/cpu_boost/sched_boost_on_
 
 const WRITABLE_PREFIXES: &[&str] = &[
     "/sys/devices/system/cpu/cpufreq/",
-    "/sys/devices/system/cpu/cpu0/",
-    "/sys/devices/system/cpu/cpu4/",
-    "/sys/devices/system/cpu/cpu7/",
+    "/sys/devices/system/cpu/cpu0/core_ctl/",
+    "/sys/devices/system/cpu/cpu4/core_ctl/",
+    "/sys/devices/system/cpu/cpu7/core_ctl/",
     "/sys/devices/system/cpu/cpu_boost/",
     "/sys/class/kgsl/kgsl-3d0/",
     "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/",
@@ -77,6 +83,322 @@ pub struct ResState {
     pub res_value: String,
     pub res_path: String,
     pub desc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseEntry {
+    pub node_path: String,
+    pub value: i64,
+}
+
+pub fn has_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+pub fn is_reversible_floor_node(path: &str) -> bool {
+    (path.starts_with("/sys/devices/system/cpu/cpufreq/") && path.ends_with("/scaling_min_freq"))
+        || path == KGSL_DEVFREQ_MIN
+        || (path.starts_with("/sys/class/devfreq/") && path.ends_with("/min_freq"))
+        || (path.starts_with("/sys/devices/system/cpu/cpu") && path.ends_with("/core_ctl/min_cpus"))
+}
+
+struct ActiveLease {
+    entries: Vec<LeaseEntry>,
+    expires_at: Option<Instant>,
+}
+
+struct LeaseState {
+    sysfs_root: String,
+    leases: BTreeMap<i32, ActiveLease>,
+    baselines: HashMap<String, i64>,
+    stop: bool,
+    timer_started: bool,
+}
+
+pub struct LeaseManager {
+    inner: Arc<(Mutex<LeaseState>, Condvar)>,
+    timer: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl LeaseManager {
+    pub fn new(sysfs_root: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(LeaseState {
+                    sysfs_root: sysfs_root.into(),
+                    leases: BTreeMap::new(),
+                    baselines: HashMap::new(),
+                    stop: false,
+                    timer_started: false,
+                }),
+                Condvar::new(),
+            )),
+            timer: Mutex::new(None),
+        }
+    }
+
+    fn full_path(root: &str, abs: &str) -> String {
+        if root.is_empty() {
+            abs.to_string()
+        } else {
+            format!("{}{}", root, abs)
+        }
+    }
+
+    fn baseline_for_node(root: &str, baselines: &HashMap<String, i64>, node_path: &str) -> i64 {
+        if let Some(&v) = baselines.get(node_path) {
+            return v;
+        }
+        if node_path.starts_with("/sys/devices/system/cpu/cpufreq/")
+            && node_path.ends_with("/scaling_min_freq")
+        {
+            let dir = node_path.rsplit_once('/').unwrap().0;
+            let avail_p = Self::full_path(root, &format!("{}/scaling_available_frequencies", dir));
+            let avail = read_freq_table(&avail_p, fallback_opps(dir));
+            return avail.first().copied().unwrap_or(300_000);
+        }
+        if node_path == KGSL_DEVFREQ_MIN
+            || node_path == "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/min_freq"
+        {
+            return ADRENO642L_HZ[0];
+        }
+        if node_path.starts_with("/sys/class/devfreq/") && node_path.ends_with("/min_freq") {
+            let dir = node_path.rsplit_once('/').unwrap().0;
+            let avail_p = Self::full_path(root, &format!("{}/available_frequencies", dir));
+            let avail = read_freq_table(&avail_p, fallback_devfreq_opps(node_path));
+            return avail.first().copied().unwrap_or(SM7325_DDR_BW[0]);
+        }
+        if node_path.ends_with("/core_ctl/min_cpus") {
+            if let Some((min_v, max_v, stock_def)) = core_ctl_bounds(node_path) {
+                let p = Self::full_path(root, node_path);
+                if let Some(cur) = read_first_int(&p) {
+                    return cur.clamp(min_v, max_v);
+                }
+                return stock_def;
+            }
+        }
+        0
+    }
+
+    fn recompute_floor(state: &LeaseState, node_path: &str) {
+        if !is_reversible_floor_node(node_path) {
+            return;
+        }
+        let mut target = Self::baseline_for_node(&state.sysfs_root, &state.baselines, node_path);
+        for lease in state.leases.values() {
+            for e in &lease.entries {
+                if e.node_path == node_path && e.value > target {
+                    target = e.value;
+                }
+            }
+        }
+        if node_path.starts_with("/sys/devices/system/cpu/cpufreq/")
+            && node_path.ends_with("/scaling_min_freq")
+        {
+            let dir = node_path.rsplit_once('/').unwrap().0;
+            let max_p = Self::full_path(&state.sysfs_root, &format!("{}/scaling_max_freq", dir));
+            if let Some(cur_max) = read_first_int(&max_p) {
+                if cur_max > 0 && target > cur_max {
+                    let avail_p =
+                        Self::full_path(&state.sysfs_root, &format!("{}/scaling_available_frequencies", dir));
+                    let avail = read_freq_table(&avail_p, fallback_opps(dir));
+                    target = clamp_to_max_opp(target, cur_max, &avail);
+                }
+            }
+        }
+        let full = Self::full_path(&state.sysfs_root, node_path);
+        let _ = io::write_file(&full, &target.to_string());
+    }
+
+    fn ensure_timer(&self) {
+        let mut slot = self.timer.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            let shared = Arc::clone(&self.inner);
+            *slot = Some(
+                thread::Builder::new()
+                    .name("UrccLeaseTimer".into())
+                    .spawn(move || Self::timer_loop(shared))
+                    .expect("lease timer thread"),
+            );
+        }
+    }
+
+    fn timer_loop(shared: Arc<(Mutex<LeaseState>, Condvar)>) {
+        let (lock, cv) = &*shared;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while !st.stop {
+            let earliest = st
+                .leases
+                .values()
+                .filter_map(|l| l.expires_at)
+                .min();
+            match earliest {
+                None => {
+                    st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if deadline > now {
+                        let (new_st, _) = cv
+                            .wait_timeout(st, deadline - now)
+                            .unwrap_or_else(|p| p.into_inner());
+                        st = new_st;
+                        if st.stop {
+                            break;
+                        }
+                    }
+                    let cur = Instant::now();
+                    let mut affected = BTreeSet::new();
+                    let expired_keys: Vec<i32> = st
+                        .leases
+                        .iter()
+                        .filter_map(|(&h, l)| match l.expires_at {
+                            Some(exp) if exp <= cur => Some(h),
+                            _ => None,
+                        })
+                        .collect();
+                    for h in expired_keys {
+                        if let Some(removed) = st.leases.remove(&h) {
+                            for e in removed.entries {
+                                affected.insert(e.node_path);
+                            }
+                        }
+                    }
+                    for node in affected {
+                        Self::recompute_floor(&st, &node);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn record_lease(&self, handle: i32, entries: Vec<LeaseEntry>, duration_ms: i64) {
+        if handle <= 0 {
+            return;
+        }
+        let mut start_timer = false;
+        let mut notify = false;
+        {
+            let (lock, cv) = &*self.inner;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            let mut touched = BTreeSet::new();
+
+            let expired: Vec<i32> = st
+                .leases
+                .iter()
+                .filter_map(|(&h, l)| match l.expires_at {
+                    Some(exp) if exp <= now => Some(h),
+                    _ => None,
+                })
+                .collect();
+            for h in expired {
+                if let Some(old) = st.leases.remove(&h) {
+                    for e in old.entries {
+                        touched.insert(e.node_path);
+                    }
+                }
+            }
+
+            if let Some(prev) = st.leases.get(&handle) {
+                for e in &prev.entries {
+                    touched.insert(e.node_path.clone());
+                }
+                if entries.is_empty() {
+                    st.leases.remove(&handle);
+                    for node in touched {
+                        Self::recompute_floor(&st, &node);
+                    }
+                    return;
+                }
+            } else if entries.is_empty() {
+                return;
+            } else if st.leases.len() >= MAX_ACTIVE_LEASES {
+                if let Some(&oldest) = st.leases.keys().next() {
+                    if let Some(old) = st.leases.remove(&oldest) {
+                        for e in old.entries {
+                            touched.insert(e.node_path);
+                        }
+                    }
+                }
+            }
+
+            let mut filtered = Vec::new();
+            for e in entries {
+                if !is_reversible_floor_node(&e.node_path) {
+                    continue;
+                }
+                if !st.baselines.contains_key(&e.node_path) {
+                    let base = Self::baseline_for_node(&st.sysfs_root, &st.baselines, &e.node_path);
+                    st.baselines.insert(e.node_path.clone(), base);
+                }
+                touched.insert(e.node_path.clone());
+                filtered.push(e);
+            }
+
+            if !filtered.is_empty() {
+                let expires_at = if duration_ms > 0 {
+                    if !st.timer_started {
+                        st.timer_started = true;
+                        start_timer = true;
+                    }
+                    notify = true;
+                    Some(now + Duration::from_millis(duration_ms as u64))
+                } else {
+                    None
+                };
+                st.leases.insert(
+                    handle,
+                    ActiveLease {
+                        entries: filtered,
+                        expires_at,
+                    },
+                );
+            } else {
+                st.leases.remove(&handle);
+            }
+            for node in touched {
+                Self::recompute_floor(&st, &node);
+            }
+            if notify {
+                cv.notify_one();
+            }
+        }
+        if start_timer {
+            self.ensure_timer();
+        }
+    }
+
+    pub fn release_lease(&self, handle: i32) {
+        let (lock, _) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(removed) = st.leases.remove(&handle) {
+            let affected: BTreeSet<String> =
+                removed.entries.into_iter().map(|e| e.node_path).collect();
+            for node in affected {
+                Self::recompute_floor(&st, &node);
+            }
+        }
+    }
+
+    pub fn active_lease_count(&self) -> usize {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|p| p.into_inner()).leases.len()
+    }
+}
+
+impl Drop for LeaseManager {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.inner;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            st.stop = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.timer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub struct UrccCore;
@@ -130,13 +452,21 @@ impl UrccCore {
     }
 
     pub fn write_node(path: &str, value: &str) -> bool {
+        Self::write_node_with_lease(path, value, None).is_ok()
+    }
+
+    pub fn write_node_with_lease(
+        path: &str,
+        value: &str,
+        out_lease: Option<&mut Option<LeaseEntry>>,
+    ) -> Result<(), String> {
         if !Self::is_safe_path(path) {
-            return false;
+            return Err("unsafe path".to_string());
         }
         if !WRITABLE_PREFIXES.iter().any(|p| path.starts_with(p)) {
-            return false;
+            return Err(format!("disallowed path: {}", path));
         }
-        write_sanitized_node(path, value).is_ok()
+        write_sanitized_node(path, value, out_lease)
     }
 
     pub fn read(id: u32) -> String {
@@ -204,13 +534,21 @@ impl UrccCore {
     }
 
     pub fn apply(id: u32, value: &str) -> Result<(), String> {
+        Self::apply_with_lease(id, value, None)
+    }
+
+    pub fn apply_with_lease(
+        id: u32,
+        value: &str,
+        out_lease: Option<&mut Option<LeaseEntry>>,
+    ) -> Result<(), String> {
         let r = match table::find(id) {
             Some(r) => r,
             None => return Err("unknown resource".to_string()),
         };
         if matches!(r.kind, Kind::ReadWrite | Kind::Write) {
             if let Some(path) = r.path {
-                return write_sanitized_node(path, value);
+                return write_sanitized_node(path, value, out_lease);
             }
         }
         if r.kind == Kind::Read {
@@ -220,6 +558,13 @@ impl UrccCore {
         match action {
             "gpu_min_mhz" => {
                 let hz = sanitize_gpu_freq_hz(value, false, true)?;
+                if let Some(slot) = out_lease {
+                    *slot = Some(LeaseEntry {
+                        node_path: KGSL_DEVFREQ_MIN.to_string(),
+                        value: hz,
+                    });
+                    return Ok(());
+                }
                 if io::write_file(KGSL_DEVFREQ_MIN, &hz.to_string()) {
                     Ok(())
                 } else {
@@ -440,21 +785,18 @@ fn read_screen_off() -> String {
 
 pub fn fill_state(id: u32) -> ResState {
     let raw = UrccCore::read(id);
-    let numeric = raw.trim().parse::<i64>().is_ok();
     let name = UrccCore::name_of(id);
-    let (value, desc) = if numeric {
-        (raw.trim().to_string(), name.to_string())
-    } else if raw.is_empty() {
-        ("-1".to_string(), name.to_string())
+    let value = if raw.is_empty() {
+        "-1".to_string()
     } else {
-        ("0".to_string(), format!("{} {}", name, raw))
+        raw
     };
     ResState {
         res_id: id as i32,
         event_id: 0,
         res_value: value,
         res_path: "0".to_string(),
-        desc,
+        desc: name.to_string(),
     }
 }
 
@@ -462,7 +804,8 @@ fn is_thermal_throttle_node(path: &str) -> bool {
     path.starts_with("/sys/class/thermal/")
         || path.ends_with("/scaling_max_freq")
         || path.ends_with("/devfreq/max_freq")
-        || path.ends_with("/3d00000.qcom,kgsl-3d0/max_freq")
+        || (path.starts_with("/sys/class/devfreq/") && path.ends_with("/max_freq"))
+        || path == "/sys/class/kgsl/kgsl-3d0/max_gpuclk"
         || path.ends_with("/thermal_up_thres")
 }
 
@@ -471,15 +814,53 @@ pub fn snap_to_table(target: i64, table: &[i64]) -> i64 {
         return target;
     }
     let mut best = table[0];
-    let mut best_diff = (target - best).abs();
+    let mut best_diff = target.abs_diff(best);
     for &v in table {
-        let diff = (target - v).abs();
+        let diff = target.abs_diff(v);
         if diff < best_diff || (diff == best_diff && v > best) {
             best = v;
             best_diff = diff;
         }
     }
     best
+}
+
+fn clamp_to_max_opp(target: i64, cur_max: i64, avail: &[i64]) -> i64 {
+    if cur_max <= 0 || target <= cur_max {
+        return target;
+    }
+    avail
+        .iter()
+        .copied()
+        .filter(|&v| v <= cur_max)
+        .max()
+        .unwrap_or(cur_max)
+}
+
+fn fallback_devfreq_opps(path: &str) -> &'static [i64] {
+    if path == "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/min_freq"
+        || path.starts_with("/sys/class/devfreq/kgsl-busmon/")
+    {
+        ADRENO642L_HZ
+    } else if path.starts_with("/sys/class/devfreq/soc:qcom,cpu-cpu-llcc-bw/") {
+        SM7325_LLCC_BW
+    } else if path.starts_with("/sys/class/devfreq/1d84000.ufshc/") {
+        SM7325_UFS_HZ
+    } else {
+        SM7325_DDR_BW
+    }
+}
+
+fn core_ctl_bounds(path: &str) -> Option<(i64, i64, i64)> {
+    if path.starts_with("/sys/devices/system/cpu/cpu0/core_ctl/") {
+        Some((1, 4, 1))
+    } else if path.starts_with("/sys/devices/system/cpu/cpu4/core_ctl/") {
+        Some((0, 3, 2))
+    } else if path.starts_with("/sys/devices/system/cpu/cpu7/core_ctl/") {
+        Some((0, 1, 0))
+    } else {
+        None
+    }
 }
 
 fn read_freq_table(avail_path: &str, fallback: &[i64]) -> Vec<i64> {
@@ -594,14 +975,28 @@ pub fn is_valid_cpuset_mask(value: &str) -> bool {
     true
 }
 
-fn write_sanitized_node(path: &str, value: &str) -> Result<(), String> {
+fn write_sanitized_node(
+    path: &str,
+    value: &str,
+    out_lease: Option<&mut Option<LeaseEntry>>,
+) -> Result<(), String> {
     if is_thermal_throttle_node(path) {
         return Ok(());
     }
     if let Some((dir, leaf)) = path.rsplit_once('/') {
         if path.starts_with("/sys/devices/system/cpu/cpufreq/") && leaf == "scaling_min_freq" {
             let avail = read_freq_table(&format!("{}/scaling_available_frequencies", dir), fallback_opps(dir));
-            let freq = sanitize_cpufreq_write(value, false, &avail)?;
+            let mut freq = sanitize_cpufreq_write(value, false, &avail)?;
+            if let Some(cur_max) = read_first_int(&format!("{}/scaling_max_freq", dir)) {
+                freq = clamp_to_max_opp(freq, cur_max, &avail);
+            }
+            if let Some(slot) = out_lease {
+                *slot = Some(LeaseEntry {
+                    node_path: path.to_string(),
+                    value: freq,
+                });
+                return Ok(());
+            }
             return if io::write_file(path, &freq.to_string()) {
                 Ok(())
             } else {
@@ -611,6 +1006,13 @@ fn write_sanitized_node(path: &str, value: &str) -> Result<(), String> {
     }
     if path == KGSL_DEVFREQ_MIN || path == "/sys/class/devfreq/3d00000.qcom,kgsl-3d0/min_freq" {
         let hz = sanitize_gpu_freq_hz(value, false, false)?;
+        if let Some(slot) = out_lease {
+            *slot = Some(LeaseEntry {
+                node_path: path.to_string(),
+                value: hz,
+            });
+            return Ok(());
+        }
         return if io::write_file(path, &hz.to_string()) {
             Ok(())
         } else {
@@ -636,16 +1038,7 @@ fn write_sanitized_node(path: &str, value: &str) -> Result<(), String> {
     }
     if path.starts_with("/sys/class/devfreq/") && path.ends_with("/min_freq") {
         let dir = path.rsplit_once('/').unwrap().0;
-        let fb = if path.contains("cpu-cpu-llcc-bw") {
-            SM7325_LLCC_BW
-        } else if path.contains("kgsl-busmon") {
-            ADRENO642L_HZ
-        } else if path.contains("1d84000.ufshc") {
-            SM7325_UFS_HZ
-        } else {
-            SM7325_DDR_BW
-        };
-        let avail = read_freq_table(&format!("{}/available_frequencies", dir), fb);
+        let avail = read_freq_table(&format!("{}/available_frequencies", dir), fallback_devfreq_opps(path));
         let raw = value
             .trim()
             .parse::<i64>()
@@ -655,6 +1048,13 @@ fn write_sanitized_node(path: &str, value: &str) -> Result<(), String> {
         } else {
             snap_to_table(raw.clamp(avail[0], *avail.last().unwrap()), &avail)
         };
+        if let Some(slot) = out_lease {
+            *slot = Some(LeaseEntry {
+                node_path: path.to_string(),
+                value: freq,
+            });
+            return Ok(());
+        }
         return if io::write_file(path, &freq.to_string()) {
             Ok(())
         } else {
@@ -662,15 +1062,8 @@ fn write_sanitized_node(path: &str, value: &str) -> Result<(), String> {
         };
     }
     if path.ends_with("/core_ctl/min_cpus") || path.ends_with("/core_ctl/max_cpus") {
-        let (min_v, max_v) = if path.starts_with("/sys/devices/system/cpu/cpu0/core_ctl/") {
-            (1i64, 4i64)
-        } else if path.starts_with("/sys/devices/system/cpu/cpu4/core_ctl/") {
-            (0i64, 3i64)
-        } else if path.starts_with("/sys/devices/system/cpu/cpu7/core_ctl/") {
-            (0i64, 1i64)
-        } else {
-            return Err(format!("unsupported core_ctl: {}", path));
-        };
+        let (min_v, max_v, _) =
+            core_ctl_bounds(path).ok_or_else(|| format!("unsupported core_ctl: {}", path))?;
         let raw = value
             .trim()
             .parse::<i64>()
@@ -681,6 +1074,15 @@ fn write_sanitized_node(path: &str, value: &str) -> Result<(), String> {
         } else {
             raw.clamp(min_v, max_v)
         };
+        if !is_max {
+            if let Some(slot) = out_lease {
+                *slot = Some(LeaseEntry {
+                    node_path: path.to_string(),
+                    value: clamped,
+                });
+                return Ok(());
+            }
+        }
         return if io::write_file(path, &clamped.to_string()) {
             Ok(())
         } else {
@@ -692,7 +1094,33 @@ fn write_sanitized_node(path: &str, value: &str) -> Result<(), String> {
             return Err(format!("invalid cpuset mask: {}", value));
         }
     }
-    if io::write_file(path, value.trim()) {
+    if path == "/proc/sys/kernel/sched_group_upmigrate"
+        || path == "/proc/sys/kernel/sched_group_downmigrate"
+    {
+        let raw = value
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("invalid sched_group migrate: {}", value))?;
+        let v = if raw <= 0 {
+            if path == "/proc/sys/kernel/sched_group_upmigrate" {
+                100
+            } else {
+                85
+            }
+        } else {
+            raw.clamp(1, 100)
+        };
+        return if io::write_file(path, &v.to_string()) {
+            Ok(())
+        } else {
+            Err(format!("write failed: {}", path))
+        };
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return Err("empty or control-char write value".to_string());
+    }
+    if io::write_file(path, trimmed) {
         Ok(())
     } else {
         Err(format!("write failed: {}", path))
@@ -789,9 +1217,70 @@ CPU7
         ));
         assert!(UrccCore::write_node("/sys/class/kgsl/kgsl-3d0/devfreq/max_freq", "180000000"));
         assert!(UrccCore::write_node("/sys/class/thermal/cooling_device0/cur_state", "3"));
+        assert!(UrccCore::write_node("/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/max_freq", "762"));
+        assert!(UrccCore::write_node("/sys/class/kgsl/kgsl-3d0/max_gpuclk", "180000000"));
+        assert!(!UrccCore::write_node("/sys/devices/system/cpu/cpu4/online", "0"));
+        assert!(has_control_chars("10\x01"));
+        assert!(!has_control_chars("94\t94"));
+        assert_eq!(snap_to_table(i64::MIN, POLICY0_OPPS), 300_000);
+        assert_eq!(snap_to_table(i64::MAX, POLICY0_OPPS), 1_804_800);
         assert_eq!(UrccCore::apply(0x0101_00a0, "500000"), Ok(()));
         assert_eq!(UrccCore::apply(0x0101_1e60, "500000"), Ok(()));
         assert_eq!(UrccCore::apply(0x0101_03a0, "1"), Ok(()));
+    }
+
+    #[test]
+    fn lease_manager_handles_stacking_reuse_baseline_and_auto_expiry() {
+        let dir = std::env::temp_dir().join(format!("urcc_lease_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p4 = dir.join("sys/devices/system/cpu/cpufreq/policy4");
+        let p7 = dir.join("sys/devices/system/cpu/cpufreq/policy7");
+        let c4 = dir.join("sys/devices/system/cpu/cpu4/core_ctl");
+        let ddr = dir.join("sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw");
+        std::fs::create_dir_all(&p4).unwrap();
+        std::fs::create_dir_all(&p7).unwrap();
+        std::fs::create_dir_all(&c4).unwrap();
+        std::fs::create_dir_all(&ddr).unwrap();
+        std::fs::write(p4.join("scaling_min_freq"), "691200\n").unwrap();
+        std::fs::write(p4.join("scaling_max_freq"), "2400000\n").unwrap();
+        std::fs::write(p7.join("scaling_min_freq"), "806400\n").unwrap();
+        std::fs::write(p7.join("scaling_max_freq"), "2400000\n").unwrap();
+        std::fs::write(c4.join("min_cpus"), "2\n").unwrap();
+        std::fs::write(ddr.join("min_freq"), "762\n").unwrap();
+
+        let mgr = LeaseManager::new(dir.to_string_lossy().to_string());
+        let p4_node = "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq".to_string();
+        let p7_node = "/sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq".to_string();
+        let c4_node = "/sys/devices/system/cpu/cpu4/core_ctl/min_cpus".to_string();
+        let ddr_node = "/sys/class/devfreq/soc:qcom,cpu-llcc-ddr-bw/min_freq".to_string();
+
+        // Stacked leases + handle reuse
+        mgr.record_lease(10, vec![LeaseEntry { node_path: p4_node.clone(), value: 1_900_800 }], 0);
+        mgr.record_lease(11, vec![LeaseEntry { node_path: p4_node.clone(), value: 1_344_000 }], 0);
+        assert_eq!(io::read_file(p4.join("scaling_min_freq")).unwrap(), "1900800");
+        mgr.record_lease(10, vec![LeaseEntry { node_path: p7_node.clone(), value: 2_035_200 }], 0);
+        assert_eq!(io::read_file(p4.join("scaling_min_freq")).unwrap(), "1344000");
+        assert_eq!(io::read_file(p7.join("scaling_min_freq")).unwrap(), "2035200");
+        mgr.release_lease(10);
+        mgr.release_lease(11);
+        assert_eq!(io::read_file(p4.join("scaling_min_freq")).unwrap(), "691200");
+        assert_eq!(io::read_file(p7.join("scaling_min_freq")).unwrap(), "806400");
+
+        // core_ctl gold baseline snapshot restores 2, not 0
+        mgr.record_lease(12, vec![LeaseEntry { node_path: c4_node.clone(), value: 3 }], 0);
+        assert_eq!(io::read_file(c4.join("min_cpus")).unwrap(), "3");
+        mgr.release_lease(12);
+        assert_eq!(io::read_file(c4.join("min_cpus")).unwrap(), "2");
+
+        // Automatic timed expiry without manual purge
+        mgr.record_lease(13, vec![LeaseEntry { node_path: ddr_node.clone(), value: 5161 }], 40);
+        assert_eq!(io::read_file(ddr.join("min_freq")).unwrap(), "5161");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(io::read_file(ddr.join("min_freq")).unwrap(), "762");
+        assert_eq!(mgr.active_lease_count(), 0);
+
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

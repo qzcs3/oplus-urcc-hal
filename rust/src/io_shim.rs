@@ -10,7 +10,8 @@
 #[cfg(target_os = "android")]
 use std::ffi::CString;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 
 pub fn read_file<P: AsRef<Path>>(path: P) -> Option<String> {
@@ -19,7 +20,19 @@ pub fn read_file<P: AsRef<Path>>(path: P) -> Option<String> {
 }
 
 pub fn write_file<P: AsRef<Path>>(path: P, value: &str) -> bool {
-    fs::write(path, value).is_ok()
+    let p = path.as_ref();
+    let mut file = match OpenOptions::new().write(true).truncate(true).open(p) {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(22) => {
+            // Some sysfs/procfs nodes reject O_TRUNC with EINVAL; retry without truncate.
+            match OpenOptions::new().write(true).open(p) {
+                Ok(f) => f,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    file.write_all(value.as_bytes()).is_ok()
 }
 
 pub fn read_int<P: AsRef<Path>>(path: P) -> Option<i64> {
@@ -84,7 +97,7 @@ pub fn property_set(key: &str, value: &str) -> bool {
 fn with_props<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>) -> R) -> R {
     use std::sync::Mutex;
     static PROPS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
-    let mut store = PROPS.lock().unwrap();
+    let mut store = PROPS.lock().unwrap_or_else(|p| p.into_inner());
     if store.is_none() {
         *store = Some(std::collections::HashMap::new());
     }
@@ -97,12 +110,13 @@ mod tests {
 
     #[test]
     fn read_write_roundtrip() {
-        let dir = std::env::temp_dir().join("urcc_io_test");
+        let dir = std::env::temp_dir().join(format!("urcc_io_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("node");
-        assert!(write_file(&path, "12345"));
-        assert_eq!(read_file(&path).unwrap(), "12345");
-        assert_eq!(read_int(&path).unwrap(), 12345);
+        std::fs::write(&path, "1900800\n").unwrap();
+        assert!(write_file(&path, "691200"));
+        assert_eq!(read_file(&path).unwrap(), "691200");
+        assert_eq!(read_int(&path).unwrap(), 691200);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

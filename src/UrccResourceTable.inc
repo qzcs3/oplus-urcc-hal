@@ -1,7 +1,7 @@
 // Resource table for the ColorOS 17 OPlus URCC HAL on Samsung Galaxy A52s 5G
 // (SM7325 / Snapdragon 778G 5G / Adreno 642L / 5.4.302-NovaKernel).
 //
-// Kept in lockstep with rust/src/table.rs and scripts/gen_urcc_resource_table.py.
+// Kept in lockstep with rust/src/table.rs.
 // Every sysfs/procfs path below has been verified live on a52sxq.
 
 const UrccResource kUrccResources[] = {

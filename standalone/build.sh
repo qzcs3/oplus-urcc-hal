@@ -181,24 +181,11 @@ BINDER_DIR="$(dirname "$BINDER_LIB")"
 
 "$LLVM_STRIP" --strip-unneeded "$OUT"
 
-# 4. Emit ready-to-stage init .rc and VINTF V1 manifest under standalone/dist/
-cat > "$DIST/vendor/etc/init/vendor.oplus.hardware.urcc-service.rc" <<'EOF'
-service vendor.urcc-hal-aidl /vendor/bin/hw/vendor.oplus.hardware.urcc-service
-    class hal
-    user root
-    group root system readproc
-    interface aidl vendor.oplus.hardware.urcc.IUrcc/default
-EOF
-
-cat > "$DIST/vendor/etc/vintf/manifest/manifest_oplus_urcc_aidl.xml" <<'EOF'
-<manifest version="1.0" type="device">
-    <hal format="aidl">
-        <name>vendor.oplus.hardware.urcc</name>
-        <version>1</version>
-        <fqname>IUrcc/default</fqname>
-    </hal>
-</manifest>
-EOF
+# 4. Copy canonical init .rc and VINTF V1 manifest into standalone/dist/
+install -m 0644 "$ROOT/scripts/urcc-service.rc" \
+    "$DIST/vendor/etc/init/vendor.oplus.hardware.urcc-service.rc"
+install -m 0644 "$ROOT/scripts/manifest_oplus_urcc_aidl.xml" \
+    "$DIST/vendor/etc/vintf/manifest/manifest_oplus_urcc_aidl.xml"
 
 # 5. Build and run host C++ unit tests
 echo "== host unit tests =="

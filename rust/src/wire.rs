@@ -441,10 +441,18 @@ pub fn read_int32_array(in_parcel: *const AParcel) -> Result<Vec<i32>, BinderSta
     Ok(unsafe { std::slice::from_raw_parts(ctx.buf, ctx.len as usize) }.to_vec())
 }
 
+pub const MAX_PARCEL_ARRAY_LEN: i32 = 4096;
+
 pub fn read_string_array(in_parcel: *const AParcel) -> Result<Vec<String>, BinderStatus> {
     let len = read_i32(in_parcel)?;
-    let mut out = Vec::with_capacity(len.max(0) as usize);
-    for _ in 0..len.max(0) {
+    if len <= 0 {
+        return Ok(Vec::new());
+    }
+    if len > MAX_PARCEL_ARRAY_LEN {
+        return Err(-22); // STATUS_BAD_VALUE
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    for _ in 0..len {
         out.push(read_string(in_parcel)?.unwrap_or_default());
     }
     Ok(out)

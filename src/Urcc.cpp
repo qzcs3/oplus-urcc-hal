@@ -73,20 +73,15 @@ void log_info(const char* fmt, ...) {
     va_end(args);
 }
 
-void set_stoi_safe_value(const std::string& raw, const std::string& base_desc,
-                         UrccRequestData* out) {
-    int64_t parsed = 0;
-    if (raw.empty()) {
-        out->res_Value = std::string(kNoValue);
-        out->desc = base_desc;
-    } else if (UrccCore::parse_strict_i64(raw, &parsed)) {
-        out->res_Value = std::to_string(parsed);
-        out->desc = base_desc;
-    } else {
-        out->res_Value = std::string("0");
-        out->desc = base_desc.empty() ? raw : (base_desc + " " + raw);
-    }
+void set_non_null_value(const std::string& raw, const std::string& base_desc,
+                        UrccRequestData* out) {
+    // Donor liburcccore.so::urccResStateRequest returns the raw sysfs string in
+    // non-null res_Value (UahMutiResStateRequest/UahResStateRequest read res_Value
+    // as std::string; only special types 0x0d/0x0f/0x11 call std::stoi() and have
+    // dedicated numeric handlers below).
+    out->res_Value = raw.empty() ? std::string(kNoValue) : raw;
     out->res_Path = std::string("0");
+    out->desc = base_desc;
 }
 
 }  // namespace
@@ -139,14 +134,14 @@ void Urcc::fill_state(uint32_t id, UrccRequestData* out) {
     out->res_Id = static_cast<int32_t>(id);
     out->event_Id = 0;
     const std::string raw = mCore.read(id);
-    set_stoi_safe_value(raw, mCore.name_of(id), out);
+    set_non_null_value(raw, mCore.name_of(id), out);
 }
 
 void Urcc::fill_node_state(int32_t res_id, const std::string& path, UrccRequestData* out) {
     out->res_Id = res_id;
     out->event_Id = 0;
     const std::string raw = mCore.read_node(path);
-    set_stoi_safe_value(raw, path, out);
+    set_non_null_value(raw, path, out);
 }
 
 int Urcc::apply_request(const std::vector<UrccRequestData>& data,
@@ -327,19 +322,18 @@ void Urcc::thermal_sampler_loop() {
     const int32_t handle = (request.handle > 0) ? request.handle : allocate_handle();
     std::vector<LeaseEntry> leases;
     apply_request(request.mUrccRequestData, &leases);
-    if (!leases.empty()) {
-        mCore.record_lease(handle, leases, request.duration);
+    if (!leases.empty() || request.handle > 0) {
+        const int64_t duration = (request.duration == 0x7fffffff) ? 0 : request.duration;
+        mCore.record_lease(handle, leases, duration);
     }
     *_aidl_return = handle;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Urcc::urccResCtlRelease(int32_t handle, int32_t* _aidl_return) {
+    // Donor liburcccore.so::urccResCtlRelease only releases resource leases,
+    // never callback listeners (which have urccResListeningUnRegister).
     mCore.release_lease(handle);
-    {
-        std::lock_guard<std::mutex> guard(mLock);
-        mCallbacks.erase(handle);
-    }
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -529,10 +523,11 @@ void Urcc::thermal_sampler_loop() {
 ::ndk::ScopedAStatus Urcc::uahNotifyExt(int32_t src, int32_t type,
                                         const std::vector<int32_t>& data,
                                         int32_t* _aidl_return) {
+    // Verified in donor vendor.oplus.hardware.urcc-service (0x1055bc): pure no-op returning 0.
+    // Screen status updates arrive exclusively via urccRuleCtl(type=1, rule=status).
+    (void)src;
+    (void)type;
     (void)data;
-    if (src == kRuleCtrlScreenStatus) {
-        mCore.set_screen_off(type == 0);
-    }
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -565,9 +560,15 @@ void Urcc::thermal_sampler_loop() {
     mCore.purge_expired_leases();
     std::vector<LeaseEntry> leases;
     apply_request(request.mUrccRequestData, &leases);
-    if (!leases.empty()) {
+    if (!leases.empty() || request.handle > 0) {
         const int32_t handle = (request.handle > 0) ? request.handle : allocate_handle();
-        mCore.record_lease(handle, leases, request.duration);
+        int64_t duration = (request.duration == 0x7fffffff) ? 0 : request.duration;
+        // Oneway callers with no handle cannot call urccResCtlRelease; bound
+        // missing duration so fire-and-forget boosts never stay permanently pinned.
+        if (request.handle <= 0 && duration <= 0) {
+            duration = 5000;
+        }
+        mCore.record_lease(handle, leases, duration);
     }
     return ::ndk::ScopedAStatus::ok();
 }
