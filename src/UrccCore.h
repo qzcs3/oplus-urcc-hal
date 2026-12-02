@@ -1,29 +1,30 @@
-// Native URCC resource core.
+// Native URCC resource core for Samsung Galaxy A52s 5G (SM7325 / Adreno 642L).
 //
 // The OnePlus resource ids come in two encodings:
+//   library form   0x01010ba0  (mode in bits 24..27, module in bits 16..23)
+//   framework form 0x10010ba0  (mode nibble in bits 28..31)
 //
-//   library form  0x01010ba0  (mode in bits 24..27, module in bits 16..23)
-//   framework form 0x1010ba0  (the same value with the mode nibble moved to
-//                                bits 28..31)
-//
-// normalize_id() folds both onto the library form, so a request from either
-// side finds the same resource.
+// normalize_id() folds both onto the library form so requests from either
+// side resolve to the same resource.
 #ifndef OPLUS_URCC_URCCCORE_H
 #define OPLUS_URCC_URCCCORE_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace aidl::vendor::oplus::hardware::urcc::impl::oplus {
 
-// How a resource value is served.
 enum class Kind {
-    kRead,       // the value is read from a file
-    kWrite,      // a control request writes the file
-    kReadWrite,  // both
-    kDerived,    // the value is computed from other sources
-    kApplied,    // no node: a control request performs the equivalent action
+    kRead,       // value is read from a sysfs/procfs node
+    kWrite,      // control request writes a sysfs/procfs node
+    kReadWrite,  // both read and write
+    kDerived,    // value computed from verified A52s nodes or state
+    kApplied,    // control request performs validated A52s tuning
 };
 
 struct UrccResource {
@@ -31,44 +32,111 @@ struct UrccResource {
     const char* name;
     int module;        // 1 cpu, 2 gpu, 3 mem, 5 thermal, 6 misc
     Kind kind;
-    const char* path;  // set for kRead/kWrite/kReadWrite
+    const char* path;    // set for kRead/kWrite/kReadWrite
     const char* action;  // set for kDerived/kApplied
+};
+
+struct LeaseEntry {
+    std::string node_path;
+    int64_t value = 0;
 };
 
 class UrccCore {
   public:
-    UrccCore();
+    explicit UrccCore(std::string sysfs_root = "");
     ~UrccCore();
 
-    // Current value of a resource, as the string the framework expects.
-    // "-1" when the resource is unknown or unreadable.
+    static uint32_t normalize_id(uint32_t id);
+
+    // Current value of a resource, as a string (always non-empty; "-1" when
+    // unknown or unreadable).
     std::string read(uint32_t id);
 
-    // Applies a control request. Returns false and fills error when the
-    // resource cannot take the value.
-    bool apply(uint32_t id, const std::string& value, std::string* error);
+    // Applies a control request. Returns false and fills error on rejection
+    // or write failure. Optional `out_lease` records a reversible floor boost
+    // (cpufreq scaling_min_freq, kgsl min_freq, core_ctl min_cpus, ddr min_freq)
+    // so Urcc::urccResCtlRelease can restore the baseline floor cleanly.
+    bool apply(uint32_t id, const std::string& value, std::string* error,
+               LeaseEntry* out_lease = nullptr);
 
-    // Path-addressed requests. The UAH client drives the core by node path
-    // (liboplus-uah-client.so: urcc_resctl_request_by_path), so a request
-    // that names a node is applied to that node. Only supported nodes are
-    // writable, so a request for another node is refused instead of silently
-    // doing nothing.
-    bool write_node(const std::string& path, const std::string& value);
+    // Path-addressed requests (liboplus-uah-client.so urcc_resctl_request_by_path).
+    // Only verified A52s SM7325 node families are writable; traversal (`..`) and
+    // unknown paths are rejected.
+    bool write_node(const std::string& path, const std::string& value,
+                    std::string* error = nullptr, LeaseEntry* out_lease = nullptr);
     std::string read_node(const std::string& path);
 
-    // The resource's OnePlus name, or "" when unknown.
-    const char* name_of(uint32_t id);
+    // Track/release reversible floor leases across active handles (max 128).
+    void record_lease(int32_t handle, const std::vector<LeaseEntry>& entries, int64_t duration_ms);
+    void release_lease(int32_t handle);
+    void purge_expired_leases();
+    size_t active_lease_count() const;
 
-    // The node the resource is served from, or "" when it has none.
-    std::string path_of(uint32_t id);
+    // Rule-control state updates (e.g. RULE_CTRL_SCREEN_STATUS=1, RULE_CTRL_POWER_MODE=200).
+    void set_screen_off(bool off);
+    bool has_screen_state() const;
+    void set_power_mode(int32_t mode);
+    int32_t power_mode() const;
+
+    // Thermal sensor read in milli-degrees Celsius (thermal_zone44 cpuss-0-usr).
+    bool read_cpu_temp_millic(int64_t* out_mc) const;
+
+    // Metadata helpers.
+    const char* name_of(uint32_t id) const;
+    std::string path_of(uint32_t id) const;
+    static size_t resource_count();
+
+    // Exposed pure helpers for unit tests & verification.
+    static bool parse_strict_i64(const std::string& s, int64_t* out);
+    static int64_t snap_to_table(int64_t target, const std::vector<int64_t>& table);
+    static bool sanitize_cpufreq_write(const std::string& value, bool is_max,
+                                       const std::vector<int64_t>& avail,
+                                       int64_t* out_khz, std::string* error);
+    static bool sanitize_gpu_freq_hz(const std::string& value, bool is_max,
+                                     bool input_is_mhz, int64_t* out_hz,
+                                     std::string* error);
+    static bool sanitize_ddr_freq(const std::string& value,
+                                  const std::vector<int64_t>& avail,
+                                  int64_t* out_freq, std::string* error);
+    static bool is_valid_cpuset_mask(const std::string& value);
+    static bool parse_qcom_core_ctl_load(const std::string& global_state, int first_cpu,
+                                         int64_t* out_percent);
+    static bool parse_qcom_core_ctl_active(const std::string& global_state, int first_cpu,
+                                           int64_t* out_active);
+    static bool parse_gpu_busy_percent(const std::string& raw, int64_t* out_percent);
+    static bool parse_touch_boost_value(const std::string& raw, int* out_enable);
+    static bool is_safe_path(const std::string& path);
 
   private:
-    const UrccResource* find(uint32_t id) const;
-    std::string derive(const char* action);
-    std::string cluster_load(int cluster);
+    struct ActiveLease {
+        std::vector<LeaseEntry> entries;
+        int64_t expires_at_ms = 0;  // 0 = until explicit release
+    };
 
-    long long mPrevGpuBusy = 0;
-    long long mPrevGpuIdle = 0;
+    const UrccResource* find(uint32_t id) const;
+    std::string full_path(const std::string& abs_path) const;
+    bool read_file_raw(const std::string& abs_path, std::string* out) const;
+    bool write_file_raw(const std::string& abs_path, const std::string& value) const;
+    bool read_first_i64(const std::string& abs_path, int64_t* out) const;
+    std::vector<int64_t> read_freq_table(const std::string& avail_path,
+                                         const std::vector<int64_t>& fallback) const;
+    std::string derive(const char* action) const;
+    std::string read_screen_off_state() const;
+    void recompute_floor_locked(const std::string& node_path);
+    int64_t baseline_floor_for_node(const std::string& node_path) const;
+    static int64_t now_monotonic_ms();
+
+    std::string mSysfsRoot;
+
+    // Virtual / rule-controlled state (no nonexistent sysfs writes).
+    std::atomic<int32_t> mScreenOff{-1};     // -1 unknown, 0 on, 1 off
+    std::atomic<int32_t> mPowerMode{0};      // 0 = MODE_NORMAL
+    std::atomic<int32_t> mBouncingEnable{0};
+    std::atomic<int32_t> mFpsgoOnOff{0};
+
+    mutable std::mutex mLeaseLock;
+    std::map<int32_t, ActiveLease> mLeases;
+    std::map<std::string, int64_t> mBaselineFloors;
 };
 
 }  // namespace aidl::vendor::oplus::hardware::urcc::impl::oplus

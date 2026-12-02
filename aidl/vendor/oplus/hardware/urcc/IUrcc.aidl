@@ -4,19 +4,20 @@ import vendor.oplus.hardware.urcc.IUrccCallback;
 import vendor.oplus.hardware.urcc.UrccRequestData;
 import vendor.oplus.hardware.urcc.UrccRequestParcel;
 
-// IUrcc — Oplus Unified Resource Control / Coordination.
+// IUrcc — OPlus Unified Resource Control / Coordination (ColorOS 17 AIDL V1).
 //
-// The method order below is the transaction order (AIDL numbers methods from 1
-// in declaration order):
-//   1 urccInit              8 urccPropertySet
-//   2 urccResCtlRequest     9 urccThermalListeningRegister
-//   3 urccResCtlRelease    10 urccThermalListeningUnRegister
-//   4 urccResStateRequest  11 uahNotifyExt
-//   5 urccResListeningRegister 12 setRelatedSysInfo
-//   6 urccResListeningUnRegister 13 urccRuleCtl
-//   7 urccPropertyGet      14 uahResCtlRequestBypass
-// The reserved built-ins are getInterfaceVersion (0xffffff) and
-// getInterfaceHash (0xfffffe).
+// Interface version: 1
+// Interface hash:    cae43655eaf0af39cbb6d273c5e2206eebe33a10
+//
+// Transaction order (1..14, verified against ColorOS 17 donor V1-ndk.so):
+//   1 urccInit                        8 urccPropertySet
+//   2 urccResCtlRequest               9 urccThermalListeningRegister
+//   3 urccResCtlRelease              10 urccThermalListeningUnRegister
+//   4 urccResStateRequest            11 uahNotifyExt
+//   5 urccResListeningRegister       12 setRelatedSysInfo
+//   6 urccResListeningUnRegister     13 urccRuleCtl
+//   7 urccPropertyGet                14 uahResCtlRequestBypass (oneway)
+@VintfStability
 interface IUrcc {
     void urccInit();
 
@@ -26,7 +27,7 @@ interface IUrcc {
 
     UrccRequestData[] urccResStateRequest(in UrccRequestParcel request);
 
-    int urccResListeningRegister(in UrccRequestParcel request, IUrccCallback callback);
+    int urccResListeningRegister(in UrccRequestParcel request, in @nullable IUrccCallback callback);
 
     int urccResListeningUnRegister(int handle);
 
@@ -34,7 +35,7 @@ interface IUrcc {
 
     int urccPropertySet(String key, String value);
 
-    int urccThermalListeningRegister(in int[] types, IUrccCallback callback);
+    int urccThermalListeningRegister(in int[] types, in @nullable IUrccCallback callback);
 
     int urccThermalListeningUnRegister(int handle);
 
@@ -44,5 +45,5 @@ interface IUrcc {
 
     int urccRuleCtl(int type, int rule, in UrccRequestData[] data);
 
-    void uahResCtlRequestBypass(in UrccRequestParcel request);
+    oneway void uahResCtlRequestBypass(in UrccRequestParcel request);
 }

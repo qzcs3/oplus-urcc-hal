@@ -3,9 +3,10 @@ package vendor.oplus.hardware.urcc;
 import vendor.oplus.hardware.urcc.IUrccCallback;
 import vendor.oplus.hardware.urcc.UrccRequestData;
 
-// UrccRequestParcel — the request the client sends to the URCC HAL.
-//
-// Field order is the wire order and must not change.
+// UrccRequestParcel — request envelope sent by UAH/URCC clients.
+// Verified exact wire field order and nullability against ColorOS 17 donor
+// UrccRequestParcel::{readFromParcel,writeToParcel}.
+@VintfStability
 parcelable UrccRequestParcel {
     int type;
     UrccRequestData[] mUrccRequestData;
@@ -14,10 +15,10 @@ parcelable UrccRequestParcel {
     int callingPID;
     int callingUID;
     long duration;
-    String[] mParams;
+    @nullable String[] mParams;
     int handle;
-    IUrccCallback urccCallback;
-    String pkgName;
-    String identity;
-    byte[] otherData;
+    @nullable IUrccCallback urccCallback;
+    @nullable String pkgName;
+    @nullable String identity;
+    @nullable byte[] otherData;
 }

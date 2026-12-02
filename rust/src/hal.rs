@@ -1,14 +1,13 @@
-// The URCC HAL: service state, the onTransact dispatch for all 14 interface
-// methods plus the reserved pair, and the sampler threads.
+// ColorOS 17 V1 URCC AIDL HAL dispatch (synced with src/Urcc.cpp).
 //
-// Every handler keeps the wire contract:
-//   * the binder status is always OK; a failed request is reported through
-//     the out parameter (the framework treats a non-zero int32 return from
-//     urccResCtlRequest as a failed request, so 0 means "accepted"),
-//   * the log tag is "UrccFramework-halservice",
-//   * every string handed back is non-empty and numeric where the client
-//     parses it with std::stoi() (res_Value / res_Path), because an empty
-//     string throws inside system_server and takes the boot sequence down.
+// Fixes over OOS15 reference:
+//   * Reads the 2nd AIDL parameter (IUrccCallback) in urccResListeningRegister.
+//   * Handles ColorOS 17 urccResStateRequest special request.type values
+//     (0x0b history, 0x0d PM status, 0x0f power consis, 0x10 dataset, 0x11 feature status).
+//   * Returns positive handle >= 1 from urccResCtlRequest (honoring request.handle > 0).
+//   * Tracks screen status & power mode from urccRuleCtl (1 / 200).
+//   * Restricts property_get/set to safe vendor.urcc.* prefixes.
+//   * Thermal sampler reads A52s SM7325 thermal_zone44 (cpuss-0-usr).
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
@@ -18,7 +17,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use urcc_service::core::{fill_state, UrccCore};
+use urcc_service::core::{fill_state, ResState, UrccCore};
 use urcc_service::io_shim as io;
 
 use crate::wire::*;
@@ -27,29 +26,34 @@ pub const LOG_TAG: &str = "UrccFramework-halservice";
 
 const CALLBACK_DESCRIPTOR: &str = "vendor.oplus.hardware.urcc.IUrccCallback";
 
-/// Parsed UrccRequestParcel fields (what the dispatch actually needs).
+const REQ_TYPE_GET_HISTORY: i32 = 0x0b;
+const REQ_TYPE_GET_PM_STATUS: i32 = 0x0d;
+const REQ_TYPE_GET_POWER_CONSIS: i32 = 0x0f;
+const REQ_TYPE_FETCH_DATASET: i32 = 0x10;
+const REQ_TYPE_GET_FEATURE_STATUS: i32 = 0x11;
+
+const RULE_CTRL_SCREEN_STATUS: i32 = 1;
+const RULE_CTRL_POWER_MODE: i32 = 200;
+
+const CPU_THERMAL_TEMP: &str = "/sys/class/thermal/thermal_zone44/temp";
+
 pub struct RequestParcel {
+    pub req_type: i32,
+    pub handle: i32,
     pub items: Vec<RequestItem>,
 }
 pub struct RequestItem {
     pub res_id: i32,
-    pub event_id: i32,
+    pub _event_id: i32,
     pub res_value: String,
     pub res_path: String,
     pub _desc: String,
 }
 
-/// One registered callback: a strong binder reference we own. Touched only
-/// under the owning Mutex, and copied only by taking an extra reference.
 struct CallbackRef(*mut AIBinder);
 unsafe impl Send for CallbackRef {}
 unsafe impl Sync for CallbackRef {}
 
-// Noop handlers for the IUrccCallback class on the service side: the class is
-// defined so callback binders received from clients can be associated and
-// transacted on (AIBinder_prepareTransaction refuses an unassociated remote
-// binder). These handlers never run: the callback object lives in the
-// client's process.
 unsafe extern "C" fn cb_noop_create(_args: *mut c_void) -> *mut c_void {
     ptr::null_mut()
 }
@@ -60,12 +64,11 @@ unsafe extern "C" fn cb_noop_transact(
     _in_parcel: *const AParcel,
     _out_parcel: *mut AParcel,
 ) -> BinderStatus {
-    -31 // STATUS_UNKNOWN_TRANSACTION
+    -31
 }
 
 fn define_callback_class() -> *mut AIBinder_Class {
     let descriptor = CString::new(CALLBACK_DESCRIPTOR).unwrap();
-    // SAFETY: descriptor is NUL-terminated; the handlers match the typedefs.
     unsafe {
         AIBinder_Class_define(
             descriptor.as_ptr() as *const c_char,
@@ -79,9 +82,6 @@ fn define_callback_class() -> *mut AIBinder_Class {
 impl CallbackRef {
     fn copy(&self) -> CallbackRef {
         if !self.0.is_null() {
-            // SAFETY: we hold at least one strong reference while &self is
-            // live; taking one more keeps the copy valid independent of the
-            // original's lifetime.
             unsafe { AIBinder_incStrong(self.0) };
         }
         CallbackRef(self.0)
@@ -91,7 +91,6 @@ impl CallbackRef {
 impl Drop for CallbackRef {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: exactly one strong reference per CallbackRef.
             unsafe { AIBinder_decStrong(self.0) };
         }
     }
@@ -100,13 +99,10 @@ impl Drop for CallbackRef {
 pub struct Service {
     res_callbacks: Mutex<HashMap<i32, CallbackRef>>,
     thermal_callbacks: Mutex<HashMap<i32, CallbackRef>>,
+    properties: Mutex<HashMap<String, String>>,
     next_handle: AtomicI32,
     running: AtomicBool,
-    /// The IUrccCallback class, as a raw pointer stored as usize (const after
-    /// creation, so the raw pointer does not affect Sync).
     callback_class: usize,
-    /// Samplers are started on the first subscriber, not at service creation.
-    /// The handles are joined in on_destroy before this Service is freed.
     res_sampler: Mutex<Option<thread::JoinHandle<()>>>,
     thermal_sampler: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -116,6 +112,7 @@ impl Service {
         Service {
             res_callbacks: Mutex::new(HashMap::new()),
             thermal_callbacks: Mutex::new(HashMap::new()),
+            properties: Mutex::new(HashMap::new()),
             next_handle: AtomicI32::new(1),
             running: AtomicBool::new(true),
             callback_class: define_callback_class() as usize,
@@ -125,11 +122,15 @@ impl Service {
     }
 
     fn next_handle(&self) -> i32 {
-        self.next_handle.fetch_add(1, Ordering::SeqCst)
+        let h = self.next_handle.fetch_add(1, Ordering::SeqCst);
+        if h <= 0 {
+            self.next_handle.store(1, Ordering::SeqCst);
+            self.next_handle.fetch_add(1, Ordering::SeqCst)
+        } else {
+            h
+        }
     }
 
-    /// Associates a client-supplied callback binder with the IUrccCallback
-    /// class so the sampler threads can transact on it.
     fn associate_callback(&self, callback: *mut AIBinder) -> bool {
         if callback.is_null() {
             return false;
@@ -138,8 +139,6 @@ impl Service {
         if class.is_null() {
             return false;
         }
-        // SAFETY: class was created by AIBinder_Class_define; callback is a
-        // live binder we own a reference to.
         let ok = unsafe { AIBinder_associateClass(callback, class) };
         if !ok {
             log(LOG_LEVEL_ERROR, LOG_TAG, "associateClass failed for callback binder");
@@ -147,9 +146,6 @@ impl Service {
         ok
     }
 
-    /// Start a sampler the first time a subscriber registers. The thread
-    /// parks on its interval and does no node reads or callback pushes while
-    /// the callbacks map is empty, so an idle service has no periodic work.
     fn ensure_res_sampler(&self) {
         let mut slot = self.res_sampler.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
@@ -177,13 +173,12 @@ impl Service {
     }
 }
 
-// The resources the framework polls for the performance gauge.
 const RES_GPU_BUSY: u32 = 0x0102_0220;
 const RES_CPU_LOAD_SILVER: u32 = 0x0101_08a0;
 const RES_CPU_LOAD_GOLD: u32 = 0x0101_08b0;
 const RES_CPU_LOAD_PRIME: u32 = 0x0101_08c0;
 
-fn sample_once() -> Vec<urcc_service::core::ResState> {
+fn sample_once() -> Vec<ResState> {
     vec![
         fill_state(RES_GPU_BUSY),
         fill_state(RES_CPU_LOAD_SILVER),
@@ -200,8 +195,6 @@ fn res_sampler_loop(state: usize) {
         if !svc.running.load(Ordering::Relaxed) {
             break;
         }
-        // With no subscribers there is nothing to read or push: stay parked
-        // until a subscriber registers instead of polling the resource nodes.
         {
             let callbacks = svc.res_callbacks.lock().unwrap_or_else(|p| p.into_inner());
             if callbacks.is_empty() {
@@ -209,8 +202,6 @@ fn res_sampler_loop(state: usize) {
             }
         }
         let sample = sample_once();
-        // Snapshot with extra strong references so a concurrent unregister
-        // cannot release a binder we are about to transact on.
         let snapshot: Vec<(i32, CallbackRef)> = {
             let callbacks = svc.res_callbacks.lock().unwrap();
             callbacks.iter().map(|(k, v)| (*k, v.copy())).collect()
@@ -225,9 +216,7 @@ fn res_sampler_loop(state: usize) {
         if !dead.is_empty() {
             let mut callbacks = svc.res_callbacks.lock().unwrap();
             for handle in dead {
-                if let Some(cb) = callbacks.remove(&handle) {
-                    drop(cb);
-                }
+                let _ = callbacks.remove(&handle);
             }
         }
     }
@@ -235,7 +224,6 @@ fn res_sampler_loop(state: usize) {
 
 fn thermal_sampler_loop(state: usize) {
     let svc = unsafe { &*(state as *const Service) };
-    // The thermal resources served from this board's zones/cdevs.
     let ids = [0x0105_1fe0u32, 0x0105_1ff0, 0x0105_1fd0, 0x0105_0030, 0x0105_0050, 0x0105_0040];
     let mut last_temp: Option<i64> = None;
     let interval = Duration::from_secs(1);
@@ -244,22 +232,19 @@ fn thermal_sampler_loop(state: usize) {
         if !svc.running.load(Ordering::Relaxed) {
             break;
         }
-        // No subscribers: skip the thermal zone read and the callback pushes.
         {
             let callbacks = svc.thermal_callbacks.lock().unwrap_or_else(|p| p.into_inner());
             if callbacks.is_empty() {
                 continue;
             }
         }
-        // mtktscpu (thermal_zone5) in milli-°C: push an event only when the
-        // temperature moved by at least 1 °C.
-        let temp = io::read_int("/sys/class/thermal/thermal_zone5/temp");
+        let temp = io::read_int(CPU_THERMAL_TEMP);
         match (temp, last_temp) {
             (Some(t), Some(prev)) if (t - prev).abs() < 1000 => continue,
             (Some(t), _) => last_temp = Some(t),
             (None, _) => continue,
         }
-        let sample: Vec<urcc_service::core::ResState> = ids.iter().map(|id| fill_state(*id)).collect();
+        let sample: Vec<ResState> = ids.iter().map(|id| fill_state(*id)).collect();
         let snapshot: Vec<(i32, CallbackRef)> = {
             let callbacks = svc.thermal_callbacks.lock().unwrap();
             callbacks.iter().map(|(k, v)| (*k, v.copy())).collect()
@@ -274,18 +259,13 @@ fn thermal_sampler_loop(state: usize) {
         if !dead.is_empty() {
             let mut callbacks = svc.thermal_callbacks.lock().unwrap();
             for handle in dead {
-                if let Some(cb) = callbacks.remove(&handle) {
-                    drop(cb);
-                }
+                let _ = callbacks.remove(&handle);
             }
         }
     }
 }
 
-// onTransact plumbing.
-
 pub unsafe extern "C" fn on_create(_args: *mut c_void) -> *mut c_void {
-    // Samplers are started on first registration, not at service creation.
     Box::into_raw(Box::new(Service::new())) as *mut c_void
 }
 
@@ -295,21 +275,10 @@ pub unsafe extern "C" fn on_destroy(user_data: *mut c_void) {
     }
     let raw = user_data as *mut Service;
     (*raw).running.store(false, Ordering::Relaxed);
-    // The sampler threads borrow `raw`; join them before the Service is freed.
-    let res_handle = (*raw)
-        .res_sampler
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
-    if let Some(handle) = res_handle {
+    if let Some(handle) = (*raw).res_sampler.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = handle.join();
     }
-    let thermal_handle = (*raw)
-        .thermal_sampler
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
-    if let Some(handle) = thermal_handle {
+    if let Some(handle) = (*raw).thermal_sampler.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = handle.join();
     }
     drop(Box::from_raw(raw));
@@ -324,23 +293,23 @@ pub unsafe extern "C" fn on_transact(
     log(LOG_LEVEL_INFO, LOG_TAG, &format!("onTransact code={} size={}", code, data_size(in_parcel)));
     let svc: &Service = match AIBinder_getUserData(binder) {
         p if !p.is_null() => &*(p as *const Service),
-        _ => return -31, // STATUS_UNKNOWN_TRANSACTION
+        _ => return -31,
     };
     let result: Result<(), BinderStatus> = match code {
         1 => dispatch_init(out_parcel),
-        2 => dispatch_res_ctl_request(in_parcel, out_parcel),
+        2 => dispatch_res_ctl_request(svc, in_parcel, out_parcel),
         3 => dispatch_res_ctl_release(svc, in_parcel, out_parcel),
         4 => dispatch_res_state_request(in_parcel, out_parcel),
         5 => dispatch_res_listening_register(svc, in_parcel, out_parcel),
         6 => dispatch_res_listening_unregister(svc, in_parcel, out_parcel),
-        7 => dispatch_property_get(in_parcel, out_parcel),
-        8 => dispatch_property_set(in_parcel, out_parcel),
+        7 => dispatch_property_get(svc, in_parcel, out_parcel),
+        8 => dispatch_property_set(svc, in_parcel, out_parcel),
         9 => dispatch_thermal_listening_register(svc, in_parcel, out_parcel),
         10 => dispatch_thermal_listening_unregister(svc, in_parcel, out_parcel),
         11 => dispatch_uah_notify_ext(in_parcel, out_parcel),
         12 => dispatch_set_related_sys_info(in_parcel, out_parcel),
         13 => dispatch_rule_ctl(in_parcel, out_parcel),
-        14 => dispatch_res_ctl_request_bypass(in_parcel, out_parcel),
+        14 => dispatch_res_ctl_request_bypass(in_parcel),
         TRANSACTION_GET_INTERFACE_VERSION => {
             write_ok_status(out_parcel).and_then(|()| write_i32(out_parcel, 1))
         }
@@ -348,7 +317,7 @@ pub unsafe extern "C" fn on_transact(
             write_ok_status(out_parcel)
                 .and_then(|()| write_string(out_parcel, "cae43655eaf0af39cbb6d273c5e2206eebe33a10"))
         }
-        _ => return -31, // STATUS_UNKNOWN_TRANSACTION
+        _ => return -31,
     };
     match result {
         Ok(()) => STATUS_OK,
@@ -363,67 +332,44 @@ fn dispatch_init(out: *mut AParcel) -> DispatchResult {
     write_ok_status(out)
 }
 
-/// Reads a UrccRequestParcel without keeping the callback binder.
 fn read_request_parcel(in_parcel: *const AParcel) -> Result<RequestParcel, BinderStatus> {
-    let (_items, callback) = read_request_parcel_inner(in_parcel)?;
+    let (parcel, callback) = read_request_parcel_inner(in_parcel)?;
     if !callback.is_null() {
-        // SAFETY: read_strong_binder handed us exactly one strong reference.
         unsafe { AIBinder_decStrong(callback) };
     }
-    Ok(RequestParcel { items: _items })
+    Ok(parcel)
 }
 
-/// Reads a UrccRequestParcel and hands back the callback binder (one strong
-/// reference, owned by the caller).
-fn read_request_parcel_with_callback(in_parcel: *const AParcel) -> Result<(Vec<RequestItem>, *mut AIBinder), BinderStatus> {
-    read_request_parcel_inner(in_parcel)
-}
-
-fn read_request_parcel_inner(in_parcel: *const AParcel) -> Result<(Vec<RequestItem>, *mut AIBinder), BinderStatus> {
-    // UrccRequestParcel carries the versioned-parcelable size header.
+fn read_request_parcel_inner(in_parcel: *const AParcel) -> Result<(RequestParcel, *mut AIBinder), BinderStatus> {
     let (p_start, p_size) = read_parcelable_header(in_parcel)?;
-    // type: int32
-    let _type = read_i32(in_parcel)?;
-    // mUrccRequestData: UrccRequestData[] (int32 length + elements, each
-    // element itself a versioned parcelable)
+    let req_type = read_i32(in_parcel)?;
     let len = read_i32(in_parcel)?.max(0);
     let mut items = Vec::with_capacity(len as usize);
     for _ in 0..len {
         let (i_start, i_size) = read_parcelable_header(in_parcel)?;
         let res_id = read_i32(in_parcel)?;
-        let event_id = read_i32(in_parcel)?;
+        let _event_id = read_i32(in_parcel)?;
         let res_value = read_string(in_parcel)?.unwrap_or_default();
         let res_path = read_string(in_parcel)?.unwrap_or_default();
-        let desc = read_string(in_parcel)?.unwrap_or_default();
+        let _desc = read_string(in_parcel)?.unwrap_or_default();
         finish_parcelable(in_parcel, i_start, i_size)?;
-        items.push(RequestItem { res_id, event_id, res_value, res_path, _desc: desc });
+        items.push(RequestItem { res_id, _event_id, res_value, res_path, _desc });
     }
-    // screenoff_support: boolean
     let _screenoff_support = read_bool(in_parcel)?;
-    // prio, callingPID, callingUID: int32 x3
     let _prio = read_i32(in_parcel)?;
     let _calling_pid = read_i32(in_parcel)?;
     let _calling_uid = read_i32(in_parcel)?;
-    // duration: int64
     let _duration = read_i64(in_parcel)?;
-    // mParams: String[]
     let _params = read_string_array(in_parcel)?;
-    // handle: int32
-    let _handle = read_i32(in_parcel)?;
-    // urccCallback: strong binder (one strong reference to the caller)
+    let handle = read_i32(in_parcel)?;
     let callback = read_strong_binder(in_parcel)?;
-    // pkgName, identity: String x2
     let _pkg_name = read_string(in_parcel)?;
     let _identity = read_string(in_parcel)?;
-    // otherData: byte[]
     let _other_data = read_byte_array(in_parcel)?;
-    // Tolerant skip to the end of the parcelable (a newer client may write
-    // trailing fields the reader does not know).
     finish_parcelable(in_parcel, p_start, p_size)?;
-    Ok((items, callback))
+    Ok((RequestParcel { req_type, handle, items }, callback))
 }
 
-/// Applies every entry of a control request; returns the count applied.
 fn apply_request(items: &[RequestItem]) -> usize {
     let mut applied = 0usize;
     for item in items {
@@ -435,37 +381,25 @@ fn apply_request(items: &[RequestItem]) -> usize {
         if item.res_value.is_empty() {
             continue;
         }
-        // The UAH client drives the core by node path as well as by resource
-        // id: liboplus-uah-client.so's urcc_resctl_request_by_path() puts the
-        // node path in res_Path.
         if item.res_path.starts_with('/') {
             if UrccCore::write_node(&item.res_path, &item.res_value) {
                 applied += 1;
-            } else {
-                log(LOG_LEVEL_INFO, LOG_TAG, &format!("urcc write {} failed", item.res_path));
             }
             continue;
         }
-        match UrccCore::apply(item.res_id as u32, &item.res_value) {
-            Ok(()) => applied += 1,
-            Err(e) => log(
-                LOG_LEVEL_INFO,
-                LOG_TAG,
-                &format!("urcc apply {} failed: {}", UrccCore::name_of(item.res_id as u32), e),
-            ),
+        if UrccCore::apply(item.res_id as u32, &item.res_value).is_ok() {
+            applied += 1;
         }
     }
     applied
 }
 
-fn dispatch_res_ctl_request(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
+fn dispatch_res_ctl_request(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let request = read_request_parcel(in_parcel)?;
-    // The handle is 0 for an accepted request. A resource with no backing
-    // node is skipped, not an error: the framework treats a non-zero return
-    // as a failed request.
     apply_request(&request.items);
+    let handle = if request.handle > 0 { request.handle } else { svc.next_handle() };
     write_ok_status(out)?;
-    write_i32(out, 0)
+    write_i32(out, handle)
 }
 
 fn dispatch_res_ctl_release(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
@@ -476,32 +410,9 @@ fn dispatch_res_ctl_release(svc: &Service, in_parcel: *const AParcel, out: *mut 
     write_i32(out, 0)
 }
 
-fn dispatch_res_state_request(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
-    let request = read_request_parcel(in_parcel)?;
-    let mut results: Vec<urcc_service::core::ResState> = Vec::new();
-    for item in &request.items {
-        log(LOG_LEVEL_INFO, LOG_TAG, &format!("urcc state: id=0x{:x} path={}", item.res_id, item.res_path));
-        // A state request may address a node by path instead of by resource id.
-        if item.res_path.starts_with('/') {
-            results.push(urcc_service::core::ResState {
-                res_id: item.res_id,
-                event_id: 0,
-                res_value: UrccCore::read_node(&item.res_path),
-                res_path: "0".to_string(),
-                desc: item.res_path.clone(),
-            });
-        } else {
-            results.push(fill_state(item.res_id as u32));
-        }
-    }
-    // A request without an explicit resource list is answered with the sampled
-    // telemetry, which is what the performance gauge consumes.
-    if results.is_empty() {
-        results = sample_once();
-    }
+fn write_state_vec(out: *mut AParcel, results: &[ResState]) -> DispatchResult {
     write_ok_status(out)?;
-    write_parcelable_array(out, &results, |item| {
-        // Each UrccRequestData is a versioned parcelable.
+    write_parcelable_array(out, results, |item| {
         let start = begin_parcelable(out)?;
         write_i32(out, item.res_id)?;
         write_i32(out, item.event_id)?;
@@ -512,19 +423,105 @@ fn dispatch_res_state_request(in_parcel: *const AParcel, out: *mut AParcel) -> D
     })
 }
 
+fn dispatch_res_state_request(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
+    let request = read_request_parcel(in_parcel)?;
+    if request.req_type == REQ_TYPE_GET_FEATURE_STATUS {
+        let results: Vec<ResState> = if request.items.is_empty() {
+            vec![ResState {
+                res_id: 0,
+                event_id: 0,
+                res_value: "0".to_string(),
+                res_path: "0".to_string(),
+                desc: "feature_status".to_string(),
+            }]
+        } else {
+            request
+                .items
+                .iter()
+                .map(|it| ResState {
+                    res_id: it.res_id,
+                    event_id: 0,
+                    res_value: "0".to_string(),
+                    res_path: "0".to_string(),
+                    desc: "feature_status".to_string(),
+                })
+                .collect()
+        };
+        return write_state_vec(out, &results);
+    }
+    if request.req_type == REQ_TYPE_GET_PM_STATUS {
+        let queried = request.items.first().map(|i| i.res_id).unwrap_or(0);
+        let active = UrccCore::power_mode();
+        let results = vec![ResState {
+            res_id: queried,
+            event_id: 0,
+            res_value: if queried == active { "1" } else { "0" }.to_string(),
+            res_path: "0".to_string(),
+            desc: "power_mode".to_string(),
+        }];
+        return write_state_vec(out, &results);
+    }
+    if request.req_type == REQ_TYPE_GET_POWER_CONSIS {
+        let results = vec![ResState {
+            res_id: 0x0101_1670,
+            event_id: 0,
+            res_value: "0".to_string(),
+            res_path: "0".to_string(),
+            desc: "power_consis".to_string(),
+        }];
+        return write_state_vec(out, &results);
+    }
+    if request.req_type == REQ_TYPE_FETCH_DATASET || request.req_type == REQ_TYPE_GET_HISTORY {
+        return write_state_vec(out, &[]);
+    }
+
+    let mut results: Vec<ResState> = Vec::new();
+    for item in &request.items {
+        if item.res_path.starts_with('/') {
+            let raw = UrccCore::read_node(&item.res_path);
+            let (val, desc) = if raw.trim().parse::<i64>().is_ok() {
+                (raw.trim().to_string(), item.res_path.clone())
+            } else {
+                ("0".to_string(), format!("{} {}", item.res_path, raw))
+            };
+            results.push(ResState {
+                res_id: item.res_id,
+                event_id: 0,
+                res_value: val,
+                res_path: "0".to_string(),
+                desc,
+            });
+        } else {
+            results.push(fill_state(item.res_id as u32));
+        }
+    }
+    if results.is_empty() {
+        results = sample_once();
+    }
+    write_state_vec(out, &results)
+}
+
 fn dispatch_res_listening_register(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
-    let (_items, callback) = read_request_parcel_with_callback(in_parcel)?;
-    if !svc.associate_callback(callback) {
-        // Not a usable callback; release the reference and answer -1.
-        if !callback.is_null() {
-            // SAFETY: read_strong_binder handed us exactly one strong reference.
-            unsafe { AIBinder_decStrong(callback) };
+    let (_parcel, parcel_cb) = read_request_parcel_inner(in_parcel)?;
+    // ColorOS 17 wire contract: 2nd AIDL argument is IUrccCallback.
+    let arg_cb = read_strong_binder(in_parcel)?;
+    let effective = if !arg_cb.is_null() {
+        if !parcel_cb.is_null() {
+            unsafe { AIBinder_decStrong(parcel_cb) };
+        }
+        arg_cb
+    } else {
+        parcel_cb
+    };
+    if !svc.associate_callback(effective) {
+        if !effective.is_null() {
+            unsafe { AIBinder_decStrong(effective) };
         }
         write_ok_status(out)?;
         return write_i32(out, -1);
     }
     let handle = svc.next_handle();
-    svc.res_callbacks.lock().unwrap().insert(handle, CallbackRef(callback));
+    svc.res_callbacks.lock().unwrap().insert(handle, CallbackRef(effective));
     svc.ensure_res_sampler();
     write_ok_status(out)?;
     write_i32(out, handle)
@@ -538,27 +535,51 @@ fn dispatch_res_listening_unregister(svc: &Service, in_parcel: *const AParcel, o
     write_i32(out, 0)
 }
 
-fn dispatch_property_get(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
+fn is_allowed_vendor_prop(key: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "vendor.urcc.",
+        "vendor.oplus.urcc.",
+        "persist.vendor.urcc.",
+        "persist.vendor.oplus.urcc.",
+        "ro.vendor.oplus.urcc.",
+    ];
+    PREFIXES.iter().any(|p| key.len() > p.len() && key.starts_with(p))
+}
+
+fn dispatch_property_get(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let key = read_string(in_parcel)?.unwrap_or_default();
-    // urccPropertyGet is property_get(key, buf, NULL): a real system-property
-    // read, not an in-memory store.
-    let value = io::property_get(&key).unwrap_or_default();
-    log(LOG_LEVEL_INFO, LOG_TAG, &format!("Urcc::urccPropertyGet key={} -> {}", key, value));
+    let value = if is_allowed_vendor_prop(&key) {
+        io::property_get(&key)
+            .or_else(|| svc.properties.lock().unwrap().get(&key).cloned())
+            .unwrap_or_default()
+    } else {
+        svc.properties.lock().unwrap().get(&key).cloned().unwrap_or_default()
+    };
     write_ok_status(out)?;
     write_string(out, &value)
 }
 
-fn dispatch_property_set(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
+fn dispatch_property_set(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let key = read_string(in_parcel)?.unwrap_or_default();
     let value = read_string(in_parcel)?.unwrap_or_default();
-    let ok = io::property_set(&key, &value);
-    // Debug keys are special-cased after the write
-    // (urccUpdateZdbDebugFlag / urccUpdateUnitTestFlag).
-    if key == "vendor.urcc.zdbdebug_on" || key == "vendor.urcc.unittest_on" {
-        log(LOG_LEVEL_INFO, LOG_TAG, &format!("urcc debug prop {} set to {}", key, value));
+    if key.is_empty() || key.len() > 96 || value.len() > 92 {
+        write_ok_status(out)?;
+        return write_i32(out, -1);
+    }
+    {
+        let mut props = svc.properties.lock().unwrap();
+        if props.len() >= 128 && !props.contains_key(&key) {
+            if let Some(first) = props.keys().next().cloned() {
+                props.remove(&first);
+            }
+        }
+        props.insert(key.clone(), value.clone());
+    }
+    if is_allowed_vendor_prop(&key) {
+        let _ = io::property_set(&key, &value);
     }
     write_ok_status(out)?;
-    write_i32(out, if ok { 0 } else { -1 })
+    write_i32(out, 0)
 }
 
 fn dispatch_thermal_listening_register(svc: &Service, in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
@@ -566,7 +587,6 @@ fn dispatch_thermal_listening_register(svc: &Service, in_parcel: *const AParcel,
     let callback = read_strong_binder(in_parcel)?;
     if !svc.associate_callback(callback) {
         if !callback.is_null() {
-            // SAFETY: read_strong_binder handed us exactly one strong reference.
             unsafe { AIBinder_decStrong(callback) };
         }
         write_ok_status(out)?;
@@ -588,9 +608,12 @@ fn dispatch_thermal_listening_unregister(svc: &Service, in_parcel: *const AParce
 }
 
 fn dispatch_uah_notify_ext(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
-    let _src = read_i32(in_parcel)?;
-    let _type = read_i32(in_parcel)?;
+    let src = read_i32(in_parcel)?;
+    let typ = read_i32(in_parcel)?;
     let _data = read_int32_array(in_parcel)?;
+    if src == RULE_CTRL_SCREEN_STATUS {
+        UrccCore::set_screen_off(typ == 0);
+    }
     write_ok_status(out)?;
     write_i32(out, 0)
 }
@@ -598,38 +621,38 @@ fn dispatch_uah_notify_ext(in_parcel: *const AParcel, out: *mut AParcel) -> Disp
 fn dispatch_set_related_sys_info(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
     let _type = read_i32(in_parcel)?;
     let _info = read_byte_array(in_parcel)?;
-    // Both arguments are ignored and 0 is returned.
     write_ok_status(out)?;
     write_i32(out, 0)
 }
 
 fn dispatch_rule_ctl(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
-    let _type = read_i32(in_parcel)?;
-    let _rule = read_i32(in_parcel)?;
+    let typ = read_i32(in_parcel)?;
+    let rule = read_i32(in_parcel)?;
     let len = read_i32(in_parcel)?.max(0);
     let mut items = Vec::with_capacity(len as usize);
     for _ in 0..len {
         let (i_start, i_size) = read_parcelable_header(in_parcel)?;
         let res_id = read_i32(in_parcel)?;
-        let event_id = read_i32(in_parcel)?;
+        let _event_id = read_i32(in_parcel)?;
         let res_value = read_string(in_parcel)?.unwrap_or_default();
         let res_path = read_string(in_parcel)?.unwrap_or_default();
-        let desc = read_string(in_parcel)?.unwrap_or_default();
+        let _desc = read_string(in_parcel)?.unwrap_or_default();
         finish_parcelable(in_parcel, i_start, i_size)?;
-        items.push(RequestItem { res_id, event_id, res_value, res_path, _desc: desc });
+        items.push(RequestItem { res_id, _event_id, res_value, res_path, _desc });
+    }
+    if typ == RULE_CTRL_SCREEN_STATUS {
+        UrccCore::set_screen_off(rule == 0);
+    } else if typ == RULE_CTRL_POWER_MODE {
+        UrccCore::set_power_mode(rule);
     }
     apply_request(&items);
     write_ok_status(out)?;
     write_i32(out, 0)
 }
 
-fn dispatch_res_ctl_request_bypass(in_parcel: *const AParcel, out: *mut AParcel) -> DispatchResult {
+/// Oneway transaction (txn 14): no reply parcel written.
+fn dispatch_res_ctl_request_bypass(in_parcel: *const AParcel) -> DispatchResult {
     let request = read_request_parcel(in_parcel)?;
     apply_request(&request.items);
-    write_ok_status(out)
-}
-
-#[allow(dead_code)]
-fn _ptr_unused() {
-    let _ = ptr::null::<u8>();
+    Ok(())
 }

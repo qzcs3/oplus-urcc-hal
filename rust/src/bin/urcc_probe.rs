@@ -75,10 +75,11 @@ unsafe extern "C" fn cb_on_transact(
         *LAST_EVENT.lock().unwrap() = hits;
         CALLBACK_HITS.fetch_add(1, Ordering::SeqCst);
     }
-    match write_ok_status(out_parcel) {
-        Ok(()) => STATUS_OK,
-        Err(rc) => rc,
+    // onCallback is oneway; out_parcel may be null.
+    if !out_parcel.is_null() {
+        let _ = write_ok_status(out_parcel);
     }
+    STATUS_OK
 }
 
 static LAST_EVENT: Mutex<String> = Mutex::new(String::new());
@@ -232,7 +233,12 @@ fn make_callback_binder() -> *mut AIBinder {
         return ptr::null_mut();
     }
     // SAFETY: class was just defined; no per-instance args.
-    unsafe { AIBinder_new(class, ptr::null_mut()) }
+    let binder = unsafe { AIBinder_new(class, ptr::null_mut()) };
+    if !binder.is_null() {
+        // SAFETY: binder is a valid local VINTF callback object.
+        unsafe { AIBinder_markVintfStability(binder) };
+    }
+    binder
 }
 
 fn main() {
@@ -267,12 +273,12 @@ fn main() {
     probe.run("urccInit", 1, |_| (), |_| true);
 
     // 7: urccPropertyGet("ro.hardware") must return the platform's hardware
-    // property value; the service forwards to a real system-property read.
+    // property value (qcom on SM7325 / A52s 5G).
     probe.run(
-        "urccPropertyGet(ro.hardware)==mt6893",
+        "urccPropertyGet(ro.hardware)==qcom",
         7,
         |in_p| { write_string(in_p, "ro.hardware").ok(); },
-        |out| read_string(out).unwrap_or(None).unwrap_or_default() == "mt6893",
+        |out| read_string(out).unwrap_or(None).unwrap_or_default() == "qcom",
     );
 
     // 4: urccResStateRequest with an empty resource list, answered with the
@@ -291,11 +297,11 @@ fn main() {
         },
     );
 
-    // 4 again, addressed by node path: thermal_zone5/temp.
+    // 4 again, addressed by node path: SM7325 thermal_zone44/temp (cpuss-0-usr).
     probe.run(
         "urccResStateRequest(by path)",
         4,
-        |in_p| write_request_parcel(in_p, 1, &[(0, "", "/sys/class/thermal/thermal_zone5/temp")], ptr::null_mut()),
+        |in_p| write_request_parcel(in_p, 1, &[(0, "", "/sys/class/thermal/thermal_zone44/temp")], ptr::null_mut()),
         |out| match read_request_data_array(out) {
             Ok(rows) => {
                 for row in &rows { println!("{}", row) }
@@ -322,7 +328,7 @@ fn main() {
     // 2: urccResCtlRequest: set CPU_CORE_CTL_MAX_CPUS_PRIME (0x01010bb0) to
     // its current value (a no-op write that proves the write path resolves).
     probe.run(
-        "urccResCtlRequest(max_cpus_prime)",
+        "urccResCtlRequest(max_cpus_prime, handle>0)",
         2,
         |in_p| {
             let cur = std::fs::read_to_string("/sys/devices/system/cpu/cpu7/core_ctl/max_cpus")
@@ -331,7 +337,7 @@ fn main() {
                 .to_string();
             write_request_parcel(in_p, 1, &[(0x0101_0bb0, Box::leak(cur.into_boxed_str()), "")], ptr::null_mut());
         },
-        |out| read_i32(out).unwrap_or(-1) == 0,
+        |out| read_i32(out).unwrap_or(-1) > 0,
     );
 
     // 13: urccRuleCtl(1, 1, [UrccRequestData]): the same apply path.
@@ -348,21 +354,49 @@ fn main() {
         |out| read_i32(out).unwrap_or(-1) == 0,
     );
 
-    // 14: uahResCtlRequestBypass: no return value beyond the status.
-    probe.run(
-        "uahResCtlRequestBypass",
-        14,
-        |in_p| write_request_parcel(in_p, 1, &[(0x0101_0b10, "4", "")], ptr::null_mut()),
-        |_| true,
-    );
+    // 14: oneway uahResCtlRequestBypass (FLAG_ONEWAY | FLAG_PRIVATE_LOCAL).
+    probe.checks += 1;
+    {
+        let mut in_parcel: *mut AParcel = ptr::null_mut();
+        let mut out_parcel: *mut AParcel = ptr::null_mut();
+        let prep = unsafe { AIBinder_prepareTransaction(probe.binder, &mut in_parcel) };
+        if prep == STATUS_OK && !in_parcel.is_null() {
+            write_request_parcel(in_parcel, 1, &[(0x0101_0b10, "4", "")], ptr::null_mut());
+            let rc = unsafe {
+                AIBinder_transact(
+                    probe.binder,
+                    14,
+                    &mut in_parcel,
+                    &mut out_parcel,
+                    FLAG_ONEWAY | FLAG_PRIVATE_LOCAL,
+                )
+            };
+            if !out_parcel.is_null() {
+                unsafe { AParcel_delete(out_parcel) };
+            }
+            if rc == STATUS_OK {
+                println!("PASS oneway uahResCtlRequestBypass");
+            } else {
+                println!("FAIL oneway uahResCtlRequestBypass");
+                probe.failures += 1;
+            }
+        } else {
+            println!("FAIL oneway uahResCtlRequestBypass (prepare)");
+            probe.failures += 1;
+        }
+    }
 
-    // 5: urccResListeningRegister with a real local callback binder.
+    // 5: urccResListeningRegister(UrccRequestParcel, IUrccCallback) with a real local callback binder.
     let mut handle: i32 = -1;
     let callback = make_callback_binder();
     probe.run(
         "urccResListeningRegister(handle>0)",
         5,
-        |in_p| write_request_parcel(in_p, 1, &[], callback),
+        |in_p| {
+            write_request_parcel(in_p, 1, &[], ptr::null_mut());
+            // SAFETY: writing a strong binder takes no refcount from the caller.
+            let _ = unsafe { AParcel_writeStrongBinder(in_p, callback) };
+        },
         |out| {
             handle = read_i32(out).unwrap_or(-1);
             handle > 0

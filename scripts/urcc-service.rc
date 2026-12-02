@@ -1,20 +1,12 @@
 #
-# Copyright (c) 2020-2021 OPLUS Technology(Shanghai) Corp., Ltd.
-# All Rights Reserved
-#
-# The vendor HAL runs from /vendor/bin/hw/ and owns its resource mapping,
-# applying the equivalent tuning through the backing sysfs nodes.
+# ColorOS 17 OPlus URCC AIDL HAL (V1) for Samsung Galaxy A52s 5G (SM7325)
 #
 service vendor.urcc-hal-aidl /vendor/bin/hw/vendor.oplus.hardware.urcc-service
     class hal
     user root
-    group root readproc
-    group system
+    group root system readproc
     interface aidl vendor.oplus.hardware.urcc.IUrcc/default
 
 on post-fs-data
-    mkdir /data/vendor/urcc 0777 system system
-    mkdir /data/vendor/uah 0777 system system
-
-on property:persist.sys.rianixia.debug=1
-    mkdir /data/vendor/urcc 0777 system system
+    mkdir /data/vendor/urcc 0770 system system
+    mkdir /data/vendor/uah 0770 system system

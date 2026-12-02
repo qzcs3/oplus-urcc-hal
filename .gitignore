@@ -1,12 +1,24 @@
+# Build output
 /rust/target/
 /build/
 /work/
 /re/
+standalone/build/
+standalone/dist/
+
+# Compiled objects, libraries, and test binaries
 *.o
+*.rlib
+*.rmeta
 *.a
 *.so
+*_test_host
+*_probe
+
+# Scratch and backup files
 *.orig
 *.bak
 *.rej
 *.pyc
+*~
 __pycache__/

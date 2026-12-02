@@ -1,116 +1,187 @@
-// The URCC HAL method bodies.
+// ColorOS 17 V1 OPlus URCC AIDL HAL method implementations for A52s 5G (SM7325).
 //
-// Resource mapping and request handling live here, in UrccCore: ids are
-// resolved to backing nodes and classes without a direct node are implemented
-// as native behaviour.
-//
-// Wire-format constraints:
-//   * the Binder status is always OK; failures are reported through the out
-//     parameter,
-//   * the log tag is "UrccFramework-halservice",
-//   * every string returned to the client is non-empty and numeric, because
-//     liboplus-uah-client.so parses the values with std::stoi() and an empty
-//     string throws inside system_server.
+// Wire-format invariants verified against ColorOS 17 donor
+// vendor.oplus.hardware.urcc-V1-ndk.so + liboplus-uah-client.so + liburcccore.so:
+//   * Binder status is always OK; failures are returned via out parameters.
+//   * Every returned UrccRequestData has non-null, std::stoi-safe res_Value
+//     and res_Path ("0"), preventing std::bad_optional_access / std::invalid_argument
+//     aborts in liboplus-uah-client.so inside system_server.
+//   * Special ColorOS 17 urccResStateRequest request.type codes:
+//       0x0b (11): UahGetHistory
+//       0x0d (13): UahGetPMStatus (active power mode)
+//       0x0f (15): UahGetPowerConsis
+//       0x10 (16): Uah_fetch_dataset
+//       0x11 (17): UahGetFeatureStatus
+//   * Background sampler threads are started lazily on first callback registration
+//     and perform zero sysfs reads when subscriber maps are empty.
+
 #include "Urcc.h"
+#include "debug_log.h"
 
 #include <android/log.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
+#include <chrono>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace aidl::vendor::oplus::hardware::urcc::impl::oplus {
-
 namespace {
 
 constexpr const char* kLogTag = "UrccFramework-halservice";
 
-// The resources the framework polls for the performance gauge.
-constexpr uint32_t kGpuBusy = 0x01020220;  // GPU_BUSY_PERCENTAGE
-constexpr uint32_t kCpuLoadSilver = 0x010108a0;
-constexpr uint32_t kCpuLoadGold = 0x010108b0;
-constexpr uint32_t kCpuLoadPrime = 0x010108c0;
+// ColorOS 17 UAH request.type codes verified from liburcccore.so + liboplus-uah-client.so.
+constexpr int32_t kReqTypeGetHistory = 0x0b;
+constexpr int32_t kReqTypeGetPmStatus = 0x0d;
+constexpr int32_t kReqTypeGetPowerConsis = 0x0f;
+constexpr int32_t kReqTypeFetchDataset = 0x10;
+constexpr int32_t kReqTypeGetFeatureStatus = 0x11;
 
-constexpr int kSampleIntervalMs = 500;
+// ColorOS 17 urccRuleCtl rule IDs verified from UAHAdaptHelper.java.
+constexpr int32_t kRuleCtrlScreenStatus = 1;
+constexpr int32_t kRuleCtrlPowerMode = 200;
 
-void log_msg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// Telemetry resource IDs polled for performance gauge callbacks.
+constexpr uint32_t kGpuBusy = 0x01020220u;
+constexpr uint32_t kCpuLoadSilver = 0x010108a0u;
+constexpr uint32_t kCpuLoadGold = 0x010108b0u;
+constexpr uint32_t kCpuLoadPrime = 0x010108c0u;
 
-void log_msg(const char* fmt, ...) {
+// Thermal resource IDs pushed on >= 1 degC temperature change.
+constexpr uint32_t kThermalSampleIds[] = {
+    0x01051fe0u, 0x01051ff0u, 0x01051fd0u,
+    0x01050030u, 0x01050050u, 0x01050040u,
+};
+
+constexpr int kResSampleIntervalMs = 500;
+constexpr int kThermalSampleIntervalMs = 1000;
+constexpr size_t kMaxCachedProperties = 128;
+constexpr const char* kNoValue = "-1";
+
+void log_info(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void log_info(const char* fmt, ...) {
+    if (!urcc_debug::debug_enabled()) {
+        return;
+    }
     va_list args;
     va_start(args, fmt);
     __android_log_vprint(ANDROID_LOG_INFO, kLogTag, fmt, args);
     va_end(args);
 }
 
-// std::stoi() accepts a leading '-', so "-1" is a safe "no value" marker.
-constexpr const char* kNoValue = "-1";
+void set_stoi_safe_value(const std::string& raw, const std::string& base_desc,
+                         UrccRequestData* out) {
+    int64_t parsed = 0;
+    if (raw.empty()) {
+        out->res_Value = std::string(kNoValue);
+        out->desc = base_desc;
+    } else if (UrccCore::parse_strict_i64(raw, &parsed)) {
+        out->res_Value = std::to_string(parsed);
+        out->desc = base_desc;
+    } else {
+        out->res_Value = std::string("0");
+        out->desc = base_desc.empty() ? raw : (base_desc + " " + raw);
+    }
+    out->res_Path = std::string("0");
+}
 
 }  // namespace
 
-Urcc::Urcc() {
-    log_msg("Urcc HAL AIDL Service is started.\n");
-    mSampler = std::thread([this]() { this->sampler_loop(); });
+Urcc::Urcc(std::string sysfs_root) : mCore(std::move(sysfs_root)) {
+    log_info("Urcc HAL AIDL Service initialized (A52s SM7325).");
 }
 
 Urcc::~Urcc() {
-    mRunning = false;
-    if (mSampler.joinable()) {
-        mSampler.join();
+    {
+        std::lock_guard<std::mutex> guard(mLock);
+        mRunning = false;
     }
+    mCv.notify_all();
+    if (mResSampler.joinable()) {
+        mResSampler.join();
+    }
+    if (mThermalSampler.joinable()) {
+        mThermalSampler.join();
+    }
+}
+
+int32_t Urcc::allocate_handle() {
+    int32_t h = mNextHandle.fetch_add(1, std::memory_order_relaxed);
+    if (h <= 0) {
+        mNextHandle.store(1, std::memory_order_relaxed);
+        h = mNextHandle.fetch_add(1, std::memory_order_relaxed);
+    }
+    return h;
+}
+
+bool Urcc::is_allowed_vendor_prop(const std::string& key) {
+    static constexpr const char* kPrefixes[] = {
+        "vendor.urcc.",
+        "vendor.oplus.urcc.",
+        "persist.vendor.urcc.",
+        "persist.vendor.oplus.urcc.",
+        "ro.vendor.oplus.urcc.",
+    };
+    for (const char* p : kPrefixes) {
+        const size_t len = std::strlen(p);
+        if (key.size() > len && key.compare(0, len, p) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void Urcc::fill_state(uint32_t id, UrccRequestData* out) {
     out->res_Id = static_cast<int32_t>(id);
     out->event_Id = 0;
-    out->res_Value = mCore.read(id);
-    if (out->res_Value.empty()) {
-        out->res_Value = kNoValue;
-    }
-    // The client parses the returned value with std::stoi().  A node whose
-    // content is text rather than a number ("force on", "enable uclamp
-    // boost") would throw std::invalid_argument inside system_server and take
-    // the boot sequence down, so a non-numeric value is reported as 0 and
-    // the raw text goes into desc.
-    const char* text = out->res_Value.c_str();
-    char* end = nullptr;
-    strtol(text, &end, 10);
-    const bool numeric = end != text && *end == '\0';
-    out->desc = mCore.name_of(id);
-    if (!numeric) {
-        out->desc += " ";
-        out->desc += out->res_Value;
-        out->res_Value = "0";
-    }
-    // res_Path is parsed numerically by the client too.
-    out->res_Path = "0";
+    const std::string raw = mCore.read(id);
+    set_stoi_safe_value(raw, mCore.name_of(id), out);
 }
 
-int Urcc::apply_request(const std::vector<UrccRequestData>& data) {
+void Urcc::fill_node_state(int32_t res_id, const std::string& path, UrccRequestData* out) {
+    out->res_Id = res_id;
+    out->event_Id = 0;
+    const std::string raw = mCore.read_node(path);
+    set_stoi_safe_value(raw, path, out);
+}
+
+int Urcc::apply_request(const std::vector<UrccRequestData>& data,
+                        std::vector<LeaseEntry>* out_leases) {
     int applied = 0;
     for (const UrccRequestData& item : data) {
-        log_msg("urcc ctl: id=0x%x path=%s value=%s\n", item.res_Id,
-                item.res_Path.c_str(), item.res_Value.c_str());
-        if (item.res_Value.empty()) {
+        const std::string val = item.res_Value.value_or("");
+        const std::string path = item.res_Path.value_or("");
+        log_info("urcc ctl: id=0x%x path=%s value=%s",
+                 item.res_Id, path.c_str(), val.c_str());
+        if (val.empty()) {
             continue;
         }
-        // The UAH client drives the core by node path as well as by resource
-        // id: liboplus-uah-client.so's urcc_resctl_request_by_path() puts the
-        // node path in res_Path. A path request is applied to that node
-        // directly; an id request goes through the resource table.
-        if (!item.res_Path.empty() && item.res_Path[0] == '/') {
-            if (mCore.write_node(item.res_Path, item.res_Value)) {
+        LeaseEntry lease;
+        std::string error;
+        if (!path.empty() && path[0] == '/') {
+            if (mCore.write_node(path, val, &error, &lease)) {
                 ++applied;
+                if (out_leases && !lease.node_path.empty()) {
+                    out_leases->push_back(std::move(lease));
+                }
             } else {
-                log_msg("urcc write %s failed\n", item.res_Path.c_str());
+                log_info("urcc write %s rejected: %s", path.c_str(), error.c_str());
             }
             continue;
         }
-        std::string error;
-        if (mCore.apply(static_cast<uint32_t>(item.res_Id), item.res_Value, &error)) {
+        if (mCore.apply(static_cast<uint32_t>(item.res_Id), val, &error, &lease)) {
             ++applied;
+            if (out_leases && !lease.node_path.empty()) {
+                out_leases->push_back(std::move(lease));
+            }
         } else {
-            log_msg("urcc apply %s failed: %s\n", mCore.name_of(item.res_Id),
-                    error.c_str());
+            log_info("urcc apply 0x%x (%s) skipped: %s",
+                     item.res_Id, mCore.name_of(static_cast<uint32_t>(item.res_Id)),
+                     error.c_str());
         }
     }
     return applied;
@@ -118,58 +189,157 @@ int Urcc::apply_request(const std::vector<UrccRequestData>& data) {
 
 void Urcc::sample_once(std::vector<UrccRequestData>* out) {
     out->clear();
-    UrccRequestData item;
-    fill_state(kGpuBusy, &item);
-    out->push_back(item);
-    fill_state(kCpuLoadSilver, &item);
-    out->push_back(item);
-    fill_state(kCpuLoadGold, &item);
-    out->push_back(item);
-    fill_state(kCpuLoadPrime, &item);
-    out->push_back(item);
-}
-
-void Urcc::sampler_loop() {
-    std::vector<UrccRequestData> sample;
-    while (mRunning) {
-        sample_once(&sample);
-
-        std::vector<std::shared_ptr<IUrccCallback>> targets;
-        {
-            std::lock_guard<std::mutex> guard(mLock);
-            for (const auto& entry : mCallbacks) {
-                targets.push_back(entry.second);
-            }
-        }
-        for (const std::shared_ptr<IUrccCallback>& callback : targets) {
-            if (callback == nullptr) {
-                continue;
-            }
-            callback->onCallback(sample);
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(kSampleIntervalMs));
+    out->reserve(4);
+    const uint32_t ids[4] = {kGpuBusy, kCpuLoadSilver, kCpuLoadGold, kCpuLoadPrime};
+    for (uint32_t id : ids) {
+        UrccRequestData item;
+        fill_state(id, &item);
+        out->push_back(std::move(item));
     }
 }
 
+void Urcc::sample_thermal_once(std::vector<UrccRequestData>* out) {
+    out->clear();
+    out->reserve(sizeof(kThermalSampleIds) / sizeof(kThermalSampleIds[0]));
+    for (uint32_t id : kThermalSampleIds) {
+        UrccRequestData item;
+        fill_state(id, &item);
+        out->push_back(std::move(item));
+    }
+}
+
+void Urcc::ensure_res_sampler_locked() {
+    if (!mResSamplerStarted) {
+        mResSamplerStarted = true;
+        mResSampler = std::thread([this]() { this->res_sampler_loop(); });
+    }
+}
+
+void Urcc::ensure_thermal_sampler_locked() {
+    if (!mThermalSamplerStarted) {
+        mThermalSamplerStarted = true;
+        mThermalSampler = std::thread([this]() { this->thermal_sampler_loop(); });
+    }
+}
+
+void Urcc::res_sampler_loop() {
+    std::vector<UrccRequestData> sample;
+    while (true) {
+        std::vector<std::pair<int32_t, std::shared_ptr<IUrccCallback>>> targets;
+        {
+            std::unique_lock<std::mutex> lk(mLock);
+            mCv.wait_for(lk, std::chrono::milliseconds(kResSampleIntervalMs),
+                         [this]() { return !mRunning; });
+            if (!mRunning) {
+                break;
+            }
+            if (mCallbacks.empty()) {
+                continue;
+            }
+            for (const auto& kv : mCallbacks) {
+                if (kv.second != nullptr) {
+                    targets.push_back(kv);
+                }
+            }
+        }
+        if (targets.empty()) {
+            continue;
+        }
+        sample_once(&sample);
+        std::vector<int32_t> dead;
+        for (const auto& [handle, cb] : targets) {
+            auto st = cb->onCallback(sample);
+            if (!st.isOk() && st.getStatus() == STATUS_DEAD_OBJECT) {
+                dead.push_back(handle);
+            }
+        }
+        if (!dead.empty()) {
+            std::lock_guard<std::mutex> guard(mLock);
+            for (int32_t h : dead) {
+                mCallbacks.erase(h);
+            }
+        }
+    }
+}
+
+void Urcc::thermal_sampler_loop() {
+    std::vector<UrccRequestData> sample;
+    bool has_last = false;
+    int64_t last_temp_mc = 0;
+    while (true) {
+        std::vector<std::pair<int32_t, std::shared_ptr<IUrccCallback>>> targets;
+        {
+            std::unique_lock<std::mutex> lk(mLock);
+            mCv.wait_for(lk, std::chrono::milliseconds(kThermalSampleIntervalMs),
+                         [this]() { return !mRunning; });
+            if (!mRunning) {
+                break;
+            }
+            if (mThermalCallbacks.empty()) {
+                continue;
+            }
+            for (const auto& kv : mThermalCallbacks) {
+                if (kv.second != nullptr) {
+                    targets.push_back(kv);
+                }
+            }
+        }
+        if (targets.empty()) {
+            continue;
+        }
+        int64_t temp_mc = 0;
+        if (!mCore.read_cpu_temp_millic(&temp_mc)) {
+            continue;
+        }
+        if (has_last && std::llabs(temp_mc - last_temp_mc) < 1000) {
+            continue;
+        }
+        has_last = true;
+        last_temp_mc = temp_mc;
+
+        sample_thermal_once(&sample);
+        std::vector<int32_t> dead;
+        for (const auto& [handle, cb] : targets) {
+            auto st = cb->onCallback(sample);
+            if (!st.isOk() && st.getStatus() == STATUS_DEAD_OBJECT) {
+                dead.push_back(handle);
+            }
+        }
+        if (!dead.empty()) {
+            std::lock_guard<std::mutex> guard(mLock);
+            for (int32_t h : dead) {
+                mThermalCallbacks.erase(h);
+            }
+        }
+    }
+}
+
+// --- AIDL IUrcc methods (1..14) ---------------------------------------------
+
 ::ndk::ScopedAStatus Urcc::urccInit() {
-    log_msg("Urcc::init is called \n");
+    log_info("Urcc::urccInit called");
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Urcc::urccResCtlRequest(const UrccRequestParcel& request,
                                              int32_t* _aidl_return) {
-    // The handle is 0 for an accepted request. A resource with no backing
-    // node is skipped, not an error: the framework treats a non-zero return
-    // as a failed request.
-    apply_request(request.mUrccRequestData);
-    *_aidl_return = 0;
+    mCore.purge_expired_leases();
+    const int32_t handle = (request.handle > 0) ? request.handle : allocate_handle();
+    std::vector<LeaseEntry> leases;
+    apply_request(request.mUrccRequestData, &leases);
+    if (!leases.empty()) {
+        mCore.record_lease(handle, leases, request.duration);
+    }
+    *_aidl_return = handle;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Urcc::urccResCtlRelease(int32_t handle, int32_t* _aidl_return) {
-    std::lock_guard<std::mutex> guard(mLock);
-    mCallbacks.erase(handle);
+    mCore.release_lease(handle);
+    {
+        std::lock_guard<std::mutex> guard(mLock);
+        mCallbacks.erase(handle);
+    }
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -177,25 +347,74 @@ void Urcc::sampler_loop() {
 ::ndk::ScopedAStatus Urcc::urccResStateRequest(const UrccRequestParcel& request,
                                                std::vector<UrccRequestData>* _aidl_return) {
     _aidl_return->clear();
+
+    // Handle ColorOS 17 special UAH query types (verified from liburcccore.so).
+    if (request.type == kReqTypeGetFeatureStatus) {
+        if (request.mUrccRequestData.empty()) {
+            UrccRequestData r;
+            r.res_Id = 0;
+            r.event_Id = 0;
+            r.res_Value = std::string("0");
+            r.res_Path = std::string("0");
+            r.desc = std::string("feature_status");
+            _aidl_return->push_back(std::move(r));
+        } else {
+            for (const auto& item : request.mUrccRequestData) {
+                UrccRequestData r;
+                r.res_Id = item.res_Id;
+                r.event_Id = 0;
+                r.res_Value = std::string("0");
+                r.res_Path = std::string("0");
+                r.desc = std::string("feature_status");
+                _aidl_return->push_back(std::move(r));
+            }
+        }
+        return ::ndk::ScopedAStatus::ok();
+    }
+
+    if (request.type == kReqTypeGetPmStatus) {
+        const int32_t active_mode = mCore.power_mode();
+        const int32_t queried_mode = request.mUrccRequestData.empty()
+                                         ? 0
+                                         : request.mUrccRequestData.front().res_Id;
+        UrccRequestData r;
+        r.res_Id = queried_mode;
+        r.event_Id = 0;
+        r.res_Value = std::string(queried_mode == active_mode ? "1" : "0");
+        r.res_Path = std::string("0");
+        r.desc = std::string("power_mode");
+        _aidl_return->push_back(std::move(r));
+        return ::ndk::ScopedAStatus::ok();
+    }
+
+    if (request.type == kReqTypeGetPowerConsis) {
+        UrccRequestData r;
+        r.res_Id = 0x01011670;
+        r.event_Id = 0;
+        r.res_Value = std::string("0");
+        r.res_Path = std::string("0");
+        r.desc = std::string("power_consis");
+        _aidl_return->push_back(std::move(r));
+        return ::ndk::ScopedAStatus::ok();
+    }
+
+    if (request.type == kReqTypeFetchDataset || request.type == kReqTypeGetHistory) {
+        return ::ndk::ScopedAStatus::ok();
+    }
+
+    // Standard resource state query (by path or resource ID).
     for (const UrccRequestData& item : request.mUrccRequestData) {
-        log_msg("urcc state: id=0x%x path=%s\n", item.res_Id,
-                item.res_Path.c_str());
+        const std::string path = item.res_Path.value_or("");
+        log_info("urcc state: id=0x%x path=%s", item.res_Id, path.c_str());
         UrccRequestData result;
-        // A state request may address a node by path instead of by resource
-        // id (the UAH client does both).
-        if (!item.res_Path.empty() && item.res_Path[0] == '/') {
-            result.res_Id = item.res_Id;
-            result.event_Id = 0;
-            result.res_Value = mCore.read_node(item.res_Path);
-            result.res_Path = "0";
-            result.desc = item.res_Path;
+        if (!path.empty() && path[0] == '/') {
+            fill_node_state(item.res_Id, path, &result);
         } else {
             fill_state(static_cast<uint32_t>(item.res_Id), &result);
         }
-        _aidl_return->push_back(result);
+        _aidl_return->push_back(std::move(result));
     }
-    // A request without an explicit resource list is answered with the
-    // sampled telemetry, which is what the performance gauge consumes.
+
     if (_aidl_return->empty()) {
         sample_once(_aidl_return);
     }
@@ -206,15 +425,18 @@ void Urcc::sampler_loop() {
         const UrccRequestParcel& request,
         const std::shared_ptr<IUrccCallback>& callback,
         int32_t* _aidl_return) {
-    if (callback == nullptr) {
+    // ColorOS 17 clients pass the callback as the 2nd AIDL parameter (falling
+    // back to request.urccCallback if only the parcel field was populated).
+    std::shared_ptr<IUrccCallback> effective = callback ? callback : request.urccCallback;
+    if (effective == nullptr) {
         *_aidl_return = -1;
         return ::ndk::ScopedAStatus::ok();
     }
-    int32_t handle;
+    const int32_t handle = allocate_handle();
     {
         std::lock_guard<std::mutex> guard(mLock);
-        handle = mNextHandle++;
-        mCallbacks[handle] = callback;
+        mCallbacks[handle] = std::move(effective);
+        ensure_res_sampler_locked();
     }
     *_aidl_return = handle;
     return ::ndk::ScopedAStatus::ok();
@@ -222,27 +444,55 @@ void Urcc::sampler_loop() {
 
 ::ndk::ScopedAStatus Urcc::urccResListeningUnRegister(int32_t handle,
                                                       int32_t* _aidl_return) {
-    std::lock_guard<std::mutex> guard(mLock);
-    mCallbacks.erase(handle);
+    {
+        std::lock_guard<std::mutex> guard(mLock);
+        mCallbacks.erase(handle);
+    }
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Urcc::urccPropertyGet(const std::string& key,
                                            std::string* _aidl_return) {
+#if defined(__ANDROID__)
+    if (is_allowed_vendor_prop(key)) {
+        char buf[PROP_VALUE_MAX] = {};
+        if (__system_property_get(key.c_str(), buf) > 0) {
+            _aidl_return->assign(buf);
+            return ::ndk::ScopedAStatus::ok();
+        }
+    }
+#endif
     std::lock_guard<std::mutex> guard(mLock);
     auto it = mProperties.find(key);
-    _aidl_return->assign(it != mProperties.end() ? it->second : "0");
+    if (it != mProperties.end()) {
+        _aidl_return->assign(it->second);
+    } else {
+        _aidl_return->clear();
+    }
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Urcc::urccPropertySet(const std::string& key,
                                            const std::string& value,
                                            int32_t* _aidl_return) {
+    if (key.empty() || key.size() > 96 || value.size() > 92) {
+        *_aidl_return = -1;
+        return ::ndk::ScopedAStatus::ok();
+    }
     {
         std::lock_guard<std::mutex> guard(mLock);
+        if (mProperties.find(key) == mProperties.end() &&
+            mProperties.size() >= kMaxCachedProperties) {
+            mProperties.erase(mProperties.begin());
+        }
         mProperties[key] = value;
     }
+#if defined(__ANDROID__)
+    if (is_allowed_vendor_prop(key)) {
+        __system_property_set(key.c_str(), value.c_str());
+    }
+#endif
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -251,15 +501,16 @@ void Urcc::sampler_loop() {
         const std::vector<int32_t>& types,
         const std::shared_ptr<IUrccCallback>& callback,
         int32_t* _aidl_return) {
+    (void)types;
     if (callback == nullptr) {
         *_aidl_return = -1;
         return ::ndk::ScopedAStatus::ok();
     }
-    int32_t handle;
+    const int32_t handle = allocate_handle();
     {
         std::lock_guard<std::mutex> guard(mLock);
-        handle = mNextHandle++;
         mThermalCallbacks[handle] = callback;
+        ensure_thermal_sampler_locked();
     }
     *_aidl_return = handle;
     return ::ndk::ScopedAStatus::ok();
@@ -267,8 +518,10 @@ void Urcc::sampler_loop() {
 
 ::ndk::ScopedAStatus Urcc::urccThermalListeningUnRegister(int32_t handle,
                                                          int32_t* _aidl_return) {
-    std::lock_guard<std::mutex> guard(mLock);
-    mThermalCallbacks.erase(handle);
+    {
+        std::lock_guard<std::mutex> guard(mLock);
+        mThermalCallbacks.erase(handle);
+    }
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -276,6 +529,10 @@ void Urcc::sampler_loop() {
 ::ndk::ScopedAStatus Urcc::uahNotifyExt(int32_t src, int32_t type,
                                         const std::vector<int32_t>& data,
                                         int32_t* _aidl_return) {
+    (void)data;
+    if (src == kRuleCtrlScreenStatus) {
+        mCore.set_screen_off(type == 0);
+    }
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -283,21 +540,35 @@ void Urcc::sampler_loop() {
 ::ndk::ScopedAStatus Urcc::setRelatedSysInfo(int32_t type,
                                              const std::vector<uint8_t>& info,
                                              int32_t* _aidl_return) {
-    // Both arguments are ignored and 0 is returned.
+    (void)type;
+    (void)info;
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Urcc::urccRuleCtl(int32_t type, int32_t rule,
-                                        const std::vector<UrccRequestData>& data,
-                                        int32_t* _aidl_return) {
-    apply_request(data);
+                                       const std::vector<UrccRequestData>& data,
+                                       int32_t* _aidl_return) {
+    if (type == kRuleCtrlScreenStatus) {
+        // Verified from logcat-v8.log: ruleId:1 status:1 (screen ON) / status:0 (screen OFF).
+        mCore.set_screen_off(rule == 0);
+    } else if (type == kRuleCtrlPowerMode) {
+        // Verified from UAHAdaptHelper.java: ruleId:200 state=POWERMODE ordinal.
+        mCore.set_power_mode(rule);
+    }
+    apply_request(data, nullptr);
     *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Urcc::uahResCtlRequestBypass(const UrccRequestParcel& request) {
-    apply_request(request.mUrccRequestData);
+    mCore.purge_expired_leases();
+    std::vector<LeaseEntry> leases;
+    apply_request(request.mUrccRequestData, &leases);
+    if (!leases.empty()) {
+        const int32_t handle = (request.handle > 0) ? request.handle : allocate_handle();
+        mCore.record_lease(handle, leases, request.duration);
+    }
     return ::ndk::ScopedAStatus::ok();
 }
 

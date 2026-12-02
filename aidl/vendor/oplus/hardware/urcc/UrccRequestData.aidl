@@ -1,12 +1,13 @@
 package vendor.oplus.hardware.urcc;
 
-// UrccRequestData — one resource state sample returned by the URCC HAL.
-//
-// Field order is the wire order and must not change.
+// UrccRequestData — one resource state or control entry.
+// Verified exact wire field order and nullability against ColorOS 17 donor
+// UrccRequestData::{readFromParcel,writeToParcel}.
+@VintfStability
 parcelable UrccRequestData {
     int res_Id;
     int event_Id;
-    String res_Value;
-    String res_Path;
-    String desc;
+    @nullable String res_Value;
+    @nullable String res_Path;
+    @nullable String desc;
 }
