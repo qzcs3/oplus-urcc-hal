@@ -392,7 +392,17 @@ void Urcc::thermal_sampler_loop() {
         return ::ndk::ScopedAStatus::ok();
     }
 
-    if (request.type == kReqTypeFetchDataset || request.type == kReqTypeGetHistory) {
+    if (request.type == kReqTypeFetchDataset) {
+        // Donor liburcccore.so::urccResStateRequest returns the accumulated
+        // reported-data ring buffer for Uah_fetch_dataset (0x10). Returning an
+        // empty vector makes liboplus-uah-client.so log
+        // "E/[UAH_CLIENT]: failed to get resource value" and fail the pull, so
+        // answer with a live telemetry snapshot instead.
+        sample_once(_aidl_return);
+        return ::ndk::ScopedAStatus::ok();
+    }
+
+    if (request.type == kReqTypeGetHistory) {
         return ::ndk::ScopedAStatus::ok();
     }
 

@@ -491,7 +491,14 @@ fn dispatch_res_state_request(in_parcel: *const AParcel, out: *mut AParcel) -> D
         }];
         return write_state_vec(out, &results);
     }
-    if request.req_type == REQ_TYPE_FETCH_DATASET || request.req_type == REQ_TYPE_GET_HISTORY {
+    if request.req_type == REQ_TYPE_FETCH_DATASET {
+        // Donor urccResStateRequest returns the reported-data ring buffer for
+        // Uah_fetch_dataset (0x10). An empty vector triggers
+        // "E/[UAH_CLIENT]: failed to get resource value" in the client, so
+        // return a live telemetry snapshot.
+        return write_state_vec(out, &sample_once());
+    }
+    if request.req_type == REQ_TYPE_GET_HISTORY {
         return write_state_vec(out, &[]);
     }
 
