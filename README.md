@@ -10,7 +10,7 @@ Native implementation of `vendor.oplus.hardware.urcc.IUrcc/default` (V1, hash `c
   - `@nullable String` fields in `UrccRequestData`, guaranteed non-null on every reply (raw strings preserved for standard `urccResStateRequest` queries like `CPU_CPUSET_*` / `THERMAL_ZONE_TYPE`; guaranteed `std::stoi`-safe `"0"`/`"1"` on `0x0d`/`0x0f`/`0x11` so `liboplus-uah-client.so` never aborts on `std::optional::value()`)
   - ColorOS 17 `urccResStateRequest` special `request.type` dispatch: `0x0b` (`UahGetHistory`), `0x0d` (`UahGetPMStatus`), `0x0f` (`UahGetPowerConsis`), `0x10` (`Uah_fetch_dataset`), `0x11` (`UahGetFeatureStatus`)
   - Dual-argument `urccResListeningRegister(UrccRequestParcel, IUrccCallback)` matching `liboplus-uah-client.so`
-- **Verified Live A52s SM7325 Hardware Bindings (Zero MTK/Transsion paths):**
+- **Verified Live A52s SM7325 Hardware Bindings (no non-A52s platform paths):**
   - **CPU OPPs:** `policy0` (`300000..1804800`, 9 OPPs), `policy4` (`691200..2400000`, 10 OPPs), `policy7` (`806400..2400000`, 10 OPPs); all `scaling_min_freq` writes strictly snapped to valid OPPs and clamped `<= scaling_max_freq`; `scaling_max_freq`, devfreq `max_freq`, and `max_gpuclk` no-op so Thermal HAL owns ceilings
   - **Qualcomm `core_ctl`:** Direct `/sys/devices/system/cpu/cpu{0,4,7}/core_ctl/active_cpus` + `First CPU:`-scoped `global_state` `Busy%:` parsing; `min_cpus` lease restoration snapshots live A52s stock baselines (`cpu0=1`, `cpu4=2`, `cpu7=0`)
   - **GPU (Adreno 642L):** `/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage` (`"51 %"` stripped for numeric telemetry) and `/sys/class/kgsl/kgsl-3d0/devfreq/{min_freq,max_freq,cur_freq}` strictly snapped to `{180, 320, 450, 560}` MHz
@@ -51,3 +51,15 @@ Verbose logging is off by default. Enable via vendor property (never `persist.sy
 ```sh
 adb shell setprop persist.vendor.oplus.urcc.debug 1
 ```
+
+---
+
+## Target device & community
+
+Ported for **ColorOS 17.0.1 (Android 17) on the Samsung Galaxy A52s 5G
+(`a52sxq`, SM7325)** — clean-room implementation bound to the real A52s
+sysfs/hardware nodes; no donor-only nodes and no fabricated values.
+
+**Telegram**
+- Main channel: [@CoreXports](https://t.me/CoreXports)
+- Discussion group: [@CoreXHubb](https://t.me/CoreXHubb)
